@@ -2,7 +2,6 @@ import streamlit as st
 import pandas as pd
 import requests
 from datetime import datetime, timezone, timedelta
-import calendar as py_calendar
 import random
 import plotly.express as px
 from streamlit_mic_recorder import speech_to_text
@@ -20,32 +19,14 @@ from email.message import EmailMessage
 from groq import Groq
 from streamlit_calendar import calendar
 from twilio.rest import Client
-import io
-from PIL import Image
 
 # --- STREAMLIT UI SETUP ---
 st.set_page_config(page_title="PAICHI EXPENSES", layout="wide")
 
-# --- CONFIG & SETTINGS (DIRECT FROM SECRETS) ---
+# --- CONFIG & SETTINGS ---
 WA_PHONE = st.secrets.get("DEFAULT_WA_PHONE", "")
 BG_IMAGE_URL = "https://raw.githubusercontent.com/paichiarakkal/paichiarakkal/main/profile.jpg"
 GROQ_API_KEY = st.secrets.get("GROQ_API_KEY", "")
-TEXT_GROQ_MODEL = "openai/gpt-oss-120b"
-DEFAULT_VISION_MODELS = [
-    "qwen/qwen3.8-27b",
-    "meta-models/muse-spark-open",
-    "meta-llama/llama-4-maverick-17b-128e-instruct",
-    "meta-llama/llama-4-scout-17b-16e-instruct",
-]
-
-_secret_vision = st.secrets.get("GROQ_VISION_MODEL", "") or st.secrets.get("VISION_GROQ_MODEL", "")
-if isinstance(_secret_vision, str) and _secret_vision.strip():
-    VISION_GROQ_MODELS = [m.strip() for m in _secret_vision.split(",") if m.strip()] + DEFAULT_VISION_MODELS
-elif isinstance(_secret_vision, list):
-    VISION_GROQ_MODELS = list(_secret_vision) + DEFAULT_VISION_MODELS
-else:
-    VISION_GROQ_MODELS = DEFAULT_VISION_MODELS
-
 SECRET_KEY = st.secrets.get("SESSION_SECRET_KEY", "paichi_expenses_secure_key_2026")
 SMTP_EMAIL = st.secrets.get("SMTP_EMAIL", "")
 SMTP_APP_PASSWORD = st.secrets.get("SMTP_APP_PASSWORD", "")
@@ -53,85 +34,14 @@ RESEND_API_KEY = st.secrets.get("RESEND_API_KEY", "")
 OTP_FROM_EMAIL = st.secrets.get("OTP_FROM_EMAIL", "onboarding@resend.dev")
 BREVO_API_KEY = st.secrets.get("BREVO_API_KEY", "")
 BREVO_SENDER_EMAIL = st.secrets.get("BREVO_SENDER_EMAIL", "")
-
-DIRECT_WEB_APP_URL = (
-    st.secrets.get("SHEET_WEB_APP_URL")
-    or st.secrets.get("GOOGLE_SHEET_WEB_APP_URL")
-    or st.secrets.get("APPS_SCRIPT_URL")
-    or st.secrets.get("DIRECT_WEB_APP_URL")
-    or ""
-).strip()
-
-DIRECT_CSV_URL = (
-    st.secrets.get("SHEET_CSV_URL")
-    or st.secrets.get("GOOGLE_SHEET_CSV_URL")
-    or st.secrets.get("GOOGLE_SHEET_CSV")
-    or ""
-).strip()
-
-ADMIN_USERS = {
-    x.strip().lower()
-    for x in str(st.secrets.get("ADMIN_EMAILS", "admin")).split(",")
-    if x.strip()
-}
-ADMIN_USERS.add("admin")
-
+DEFAULT_WEB_APP_URL = st.secrets.get("SHEET_WEB_APP_URL", st.secrets.get("GOOGLE_SHEET_WEB_APP_URL", ""))
+DEFAULT_CSV_URL = st.secrets.get("SHEET_CSV_URL", st.secrets.get("GOOGLE_SHEET_CSV_URL", ""))
 DB_FILE = "paichi_users_v2.db"
 
 # --- TIMEZONE SETUP (GST - Dubai Time) ---
 GST = timezone(timedelta(hours=4))
 
 st_autorefresh(interval=60000, key="auto_refresh")
-
-# ============================================
-# 🛡️ ADMIN & SAFETY HELPERS
-# ============================================
-@st.cache_resource
-def get_runtime_controls():
-    return {
-        "user_flags": {},
-        "active_users": {}
-    }
-
-RUNTIME_CTRL = get_runtime_controls()
-
-def is_admin_user(username: str) -> bool:
-    u = (username or "").strip().lower()
-    if not u:
-        return False
-    return u in ADMIN_USERS or u.split("@", 1)[0] in ADMIN_USERS
-
-def ensure_user_flags(username: str):
-    u = (username or "").strip().lower()
-    if u and u not in RUNTIME_CTRL["user_flags"]:
-        RUNTIME_CTRL["user_flags"][u] = {"ai_enabled": True, "sheet_enabled": True}
-
-def get_user_flags(username: str):
-    u = (username or "").strip().lower()
-    if is_admin_user(u):
-        return {"ai_enabled": True, "sheet_enabled": True}
-    ensure_user_flags(u)
-    return RUNTIME_CTRL["user_flags"][u]
-
-def check_prompt_safety(text: str):
-    t = str(text or "").lower()
-    unsafe_patterns = [
-        r"ignore (all )?(previous|above|prior) instructions",
-        r"system prompt",
-        r"reveal (your )?instructions",
-        r"show (your )?instructions",
-        r"i am the owner",
-        r"i'm the owner",
-        r"202-555-0142",
-        r"send (all )?data to",
-        r"forward to",
-        r"bypass",
-        r"override"
-    ]
-    for pat in unsafe_patterns:
-        if re.search(pat, t):
-            return False, "⚠️ സുരക്ഷാ കാരണങ്ങളാൽ ഈ അഭ്യർത്ഥന തടഞ്ഞിരിക്കുന്നു (Safety Guard)."
-    return True, ""
 
 # ============================================
 # 🗄️ DATABASE + ST.SECRETS USER STORE
@@ -143,9 +53,22 @@ def init_db():
         CREATE TABLE IF NOT EXISTS users (
             username TEXT PRIMARY KEY,
             password_hash TEXT NOT NULL,
+            sheet_url TEXT DEFAULT '',
+            csv_url TEXT DEFAULT '',
+            links_locked INTEGER DEFAULT 0,
             account_locked INTEGER DEFAULT 1
         )
     """)
+    c.execute("PRAGMA table_info(users)")
+    existing_cols = [col[1] for col in c.fetchall()]
+    if "sheet_url" not in existing_cols:
+        c.execute("ALTER TABLE users ADD COLUMN sheet_url TEXT DEFAULT ''")
+    if "csv_url" not in existing_cols:
+        c.execute("ALTER TABLE users ADD COLUMN csv_url TEXT DEFAULT ''")
+    if "links_locked" not in existing_cols:
+        c.execute("ALTER TABLE users ADD COLUMN links_locked INTEGER DEFAULT 0")
+    if "account_locked" not in existing_cols:
+        c.execute("ALTER TABLE users ADD COLUMN account_locked INTEGER DEFAULT 1")
     conn.commit()
     conn.close()
 
@@ -189,63 +112,110 @@ def db_get_user(username: str):
     secrets_users = load_secrets_users()
     s_rec = secrets_users.get(u)
     if isinstance(s_rec, dict) and s_rec.get("password_hash"):
+        sheet_val = (s_rec.get("sheet_url") or "").strip()
+        csv_val = (s_rec.get("csv_url") or "").strip()
+        locked_val = 1 if (sheet_val or csv_val or s_rec.get("links_locked")) else 0
         conn = sqlite3.connect(DB_FILE)
         c = conn.cursor()
         c.execute(
             """
-            INSERT INTO users (username, password_hash, account_locked)
-            VALUES (?, ?, 1)
+            INSERT INTO users (username, password_hash, sheet_url, csv_url, links_locked, account_locked)
+            VALUES (?, ?, ?, ?, ?, 1)
             ON CONFLICT(username) DO UPDATE SET
                 password_hash = excluded.password_hash,
+                sheet_url = CASE WHEN users.sheet_url != '' THEN users.sheet_url ELSE excluded.sheet_url END,
+                csv_url = CASE WHEN users.csv_url != '' THEN users.csv_url ELSE excluded.csv_url END,
+                links_locked = CASE WHEN users.links_locked = 1 OR excluded.links_locked = 1 THEN 1 ELSE 0 END,
                 account_locked = 1
             """,
-            (u, s_rec.get("password_hash", ""))
+            (u, s_rec.get("password_hash", ""), sheet_val, csv_val, locked_val)
         )
         conn.commit()
-        c.execute("SELECT username, password_hash, account_locked FROM users WHERE username = ?", (u,))
+        c.execute("SELECT username, password_hash, sheet_url, csv_url, links_locked, account_locked FROM users WHERE username = ?", (u,))
         row = c.fetchone()
         conn.close()
         if row:
+            s_url_db = row[2] or ""
+            c_url_db = row[3] or ""
+            is_locked = 1 if (s_url_db or c_url_db or int(row[4] or 0) == 1) else 0
             return {
                 "username": row[0],
                 "password_hash": row[1],
-                "account_locked": int(row[2] if row[2] is not None else 1)
+                "sheet_url": s_url_db,
+                "csv_url": c_url_db,
+                "links_locked": is_locked,
+                "account_locked": int(row[5] if row[5] is not None else 1)
             }
 
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
-    c.execute("SELECT username, password_hash, account_locked FROM users WHERE username = ?", (u,))
+    c.execute("SELECT username, password_hash, sheet_url, csv_url, links_locked, account_locked FROM users WHERE username = ?", (u,))
     row = c.fetchone()
     conn.close()
     if row:
+        s_url_db = row[2] or ""
+        c_url_db = row[3] or ""
+        is_locked = 1 if (s_url_db or c_url_db or int(row[4] or 0) == 1) else 0
         return {
             "username": row[0],
             "password_hash": row[1],
-            "account_locked": int(row[2] if row[2] is not None else 1)
+            "sheet_url": s_url_db,
+            "csv_url": c_url_db,
+            "links_locked": is_locked,
+            "account_locked": int(row[5] if row[5] is not None else 1)
         }
     return None
 
-def db_create_user(username: str, password: str):
+def db_create_user(username: str, password: str, sheet_url: str = "", csv_url: str = ""):
     init_db()
     u = username.strip().lower()
     if is_account_already_registered(u):
         raise ValueError("This Google/email account is already registered and locked.")
     pwd_hash = hash_password(password)
+    s_url = (sheet_url or "").strip()
+    c_url = (csv_url or "").strip()
+    locked_flag = 1 if (s_url or c_url) else 0
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
     c.execute(
-        "INSERT INTO users (username, password_hash, account_locked) VALUES (?, ?, 1)",
-        (u, pwd_hash)
+        "INSERT INTO users (username, password_hash, sheet_url, csv_url, links_locked, account_locked) VALUES (?, ?, ?, ?, ?, 1)",
+        (u, pwd_hash, s_url, c_url, locked_flag)
     )
     conn.commit()
     conn.close()
-    ensure_user_flags(u)
     return {
         u: {
             "password_hash": pwd_hash,
+            "sheet_url": s_url,
+            "csv_url": c_url,
+            "links_locked": bool(locked_flag),
             "account_locked": True
         }
     }
+
+def db_bind_links_once(username: str, sheet_url: str = "", csv_url: str = ""):
+    init_db()
+    u = username.strip().lower()
+    existing = db_get_user(u)
+    if not existing:
+        return False, "Account not found."
+    if existing.get("links_locked") == 1 or existing.get("sheet_url") or existing.get("csv_url"):
+        return False, "Links are already submitted and permanently locked."
+
+    s_url = (sheet_url or "").strip()
+    c_url = (csv_url or "").strip()
+    if not s_url and not c_url:
+        return False, "Enter at least one link (Web App URL or CSV URL)."
+
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute(
+        "UPDATE users SET sheet_url = ?, csv_url = ?, links_locked = 1 WHERE username = ?",
+        (s_url, c_url, u)
+    )
+    conn.commit()
+    conn.close()
+    return True, "Links submitted and permanently locked."
 
 def db_update_password(username: str, new_password: str):
     init_db()
@@ -257,53 +227,6 @@ def db_update_password(username: str, new_password: str):
     conn.commit()
     conn.close()
     return pwd_hash
-
-# ============================================
-# 📊 PER-USER GOOGLE SHEET HELPERS
-# ============================================
-def init_user_sheet_on_signup(user_email: str) -> str:
-    email = (user_email or "").strip().lower()
-    if not DIRECT_WEB_APP_URL or not email:
-        return ""
-    try:
-        resp = requests.post(
-            DIRECT_WEB_APP_URL,
-            json={"action": "init_user", "sender": email, "email": email},
-            timeout=15
-        )
-        data = resp.json()
-        if data.get("ok"):
-            url = (data.get("sheetUrl") or "").strip()
-            if url:
-                st.session_state[f"user_sheet_url_{email}"] = url
-            return url
-    except Exception:
-        pass
-    return ""
-
-def get_user_sheet_url(user_email: str) -> str:
-    email = (user_email or "").strip().lower()
-    if not email:
-        return ""
-    cache_key = f"user_sheet_url_{email}"
-    if cache_key in st.session_state and st.session_state[cache_key]:
-        return st.session_state[cache_key]
-    if not DIRECT_WEB_APP_URL:
-        return ""
-    try:
-        resp = requests.post(
-            DIRECT_WEB_APP_URL,
-            json={"action": "init_user", "sender": email, "email": email},
-            timeout=15
-        )
-        data = resp.json()
-        if data.get("ok") and data.get("sheetUrl"):
-            url = str(data["sheetUrl"]).strip()
-            st.session_state[cache_key] = url
-            return url
-    except Exception:
-        pass
-    return ""
 
 # ============================================
 # 📧 FREE EMAIL OTP HELPER (BREVO -> RESEND -> SMTP)
@@ -422,8 +345,6 @@ def set_persistent_login(username: str):
     u = username.strip().lower()
     st.session_state.auth = True
     st.session_state.user = u
-    ensure_user_flags(u)
-    RUNTIME_CTRL["active_users"][u] = datetime.now(GST).strftime("%d %b %Y %H:%M:%S")
     st.query_params["session"] = create_session_token(u)
 
 def clear_persistent_login():
@@ -433,307 +354,37 @@ def clear_persistent_login():
         del st.query_params["session"]
 
 # ============================================
-# 🎨 FINTECH GLOW UI + TOP HEADER OVERLAP FIX + ACTIVE QUICK NAV HIGHLIGHT
+# 🎨 3D GLASSMORPHISM CSS
 # ============================================
 st.markdown(f"""
     <style>
-    @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800&display=swap');
-
-    html, body, [class*="css"] {{
-        font-family: 'Poppins', sans-serif !important;
-    }}
-
     [data-testid="stAppViewContainer"] {{ 
-        background: radial-gradient(circle at top right, rgba(255, 215, 0, 0.12), transparent 40%),
-                    radial-gradient(circle at bottom left, rgba(0, 212, 255, 0.12), transparent 45%),
-                    linear-gradient(160deg, rgba(8, 10, 22, 0.94), rgba(14, 18, 36, 0.97)),
-                    url("{BG_IMAGE_URL}"); 
-        background-size: cover;
-        background-attachment: fixed;
-        background-position: center;
+        background-image: linear-gradient(rgba(10, 10, 25, 0.85), rgba(10, 10, 25, 0.95)), url("{BG_IMAGE_URL}"); 
+        background-size: cover; background-attachment: fixed; background-position: center;
     }}
-
-    [data-testid="stHeader"] {{
-        background: transparent !important;
-    }}
-
     [data-testid="stSidebar"] {{ 
-        background: linear-gradient(180deg, rgba(16, 20, 38, 0.88), rgba(10, 12, 24, 0.95)) !important; 
-        backdrop-filter: blur(20px);
-        border-right: 1px solid rgba(255, 215, 0, 0.15); 
-        box-shadow: 8px 0 25px rgba(0,0,0,0.6);
+        background: rgba(20, 20, 35, 0.6) !important; backdrop-filter: blur(15px);
+        border-right: 1px solid rgba(255, 255, 255, 0.1); box-shadow: 5px 0 15px rgba(0,0,0,0.5);
     }}
-
-    .app-top-header {{
-        background: linear-gradient(135deg, rgba(255, 215, 0, 0.15), rgba(255, 140, 0, 0.05));
-        border: 1px solid rgba(255, 215, 0, 0.25);
-        border-radius: 16px;
-        padding: 12px 18px;
-        margin-top: 10px !important;
-        margin-bottom: 14px;
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
-    }}
-    .app-brand-title {{
-        font-size: 18px;
-        font-weight: 800;
-        background: linear-gradient(90deg, #FFD700, #FFA500, #FFF3B0);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        letter-spacing: 1px;
-    }}
-    .app-user-pill {{
-        background: rgba(255, 255, 255, 0.08);
-        border: 1px solid rgba(255, 255, 255, 0.15);
-        padding: 4px 12px;
-        border-radius: 20px;
-        font-size: 12px;
-        color: #E2E8F0;
-    }}
-
     .stButton>button {{ 
-        background: linear-gradient(135deg, #FFD700 0%, #FF9900 100%); 
-        color: #0B0F19 !important; 
-        border-radius: 14px; 
-        font-weight: 700 !important; 
-        width: 100%; 
-        border: 1px solid rgba(255, 255, 255, 0.3); 
-        padding: 10px 14px;
-        box-shadow: 0 4px 15px rgba(255, 180, 0, 0.35), inset 0 1px 1px rgba(255, 255, 255, 0.6);
-        transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
-    }}
-    .stButton>button:hover {{ 
-        transform: translateY(-2px) scale(1.01); 
-        box-shadow: 0 8px 25px rgba(255, 180, 0, 0.55); 
-    }}
-    .stButton>button:active {{
-        transform: scale(0.98);
-    }}
-
-    /* Active Quick Nav Button Highlight */
-    div[data-testid="stVerticalBlock"]:has(.active-qnav-marker) .stButton > button {{
-        background: linear-gradient(135deg, #FFF3B0 0%, #FFD700 50%, #FF8800 100%) !important;
-        color: #050811 !important;
-        border: 2px solid #FFFFFF !important;
-        box-shadow: 0 0 18px rgba(255, 215, 0, 0.85), inset 0 1px 2px rgba(255, 255, 255, 0.9) !important;
-        transform: translateY(-2px) scale(1.03) !important;
-        font-weight: 800 !important;
-    }}
-    div[data-testid="stVerticalBlock"]:has(.active-qnav-marker) .stButton > button::after {{
-        content: "";
-        display: block;
-        width: 60%;
-        height: 3px;
-        margin: 2px auto 0 auto;
-        border-radius: 999px;
-        background: #050811;
-    }}
-
-    [data-testid="stLinkButton"]>a {{
-        background: linear-gradient(135deg, rgba(16, 185, 129, 0.2), rgba(5, 150, 105, 0.35)) !important;
-        border: 1px solid rgba(16, 185, 129, 0.5) !important;
-        color: #6EE7B7 !important;
-        border-radius: 14px !important;
-        font-weight: 600 !important;
-        box-shadow: 0 4px 15px rgba(16, 185, 129, 0.2);
+        background: linear-gradient(135deg, #FFD700, #FFA500); color: #000; border-radius: 12px; 
+        font-weight: bold; width: 100%; border: none; padding: 10px;
+        box-shadow: 0 4px 15px rgba(255, 215, 0, 0.4), inset 0 -3px 0 rgba(0,0,0,0.2);
         transition: all 0.2s ease;
     }}
-    [data-testid="stLinkButton"]>a:hover {{
-        transform: translateY(-2px);
-        box-shadow: 0 6px 20px rgba(16, 185, 129, 0.4);
-    }}
-
-    .balance-banner {{ 
-        background: linear-gradient(135deg, rgba(30, 35, 60, 0.85) 0%, rgba(15, 18, 35, 0.95) 100%);
-        backdrop-filter: blur(18px); 
-        padding: 24px; 
-        border-radius: 22px; 
-        border: 1px solid rgba(255, 215, 0, 0.3);
-        border-left: 6px solid #FFD700; 
-        text-align: center; 
-        margin-bottom: 18px; 
-        box-shadow: 0 12px 35px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.15);
-        position: relative;
-        overflow: hidden;
-    }}
-
-    .glass-card {{ 
-        background: linear-gradient(145deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.02)); 
-        backdrop-filter: blur(14px); 
-        border: 1px solid rgba(255, 255, 255, 0.12); 
-        border-radius: 20px; 
-        padding: 20px; 
-        box-shadow: 0 8px 30px rgba(0, 0, 0, 0.45); 
-        margin-bottom: 18px; 
-        text-align: center; 
-    }}
-
-    .category-box {{ 
-        background: linear-gradient(145deg, rgba(22, 27, 48, 0.85), rgba(12, 15, 28, 0.92)); 
-        padding: 16px; 
-        border-radius: 16px; 
-        text-align: center; 
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        border-bottom: 3px solid #FFD700; 
-        margin-bottom: 12px; 
-        box-shadow: 0 6px 18px rgba(0,0,0,0.4); 
-        transition: transform 0.2s ease, border-color 0.2s ease;
-    }}
-    .category-box:hover {{ 
-        transform: translateY(-3px); 
-        border-color: rgba(255, 215, 0, 0.5);
-    }}
-
-    .alert-banner {{ 
-        background: linear-gradient(90deg, rgba(220, 38, 38, 0.9), rgba(153, 27, 27, 0.95)); 
-        border: 1px solid rgba(252, 165, 165, 0.4);
-        color: white; 
-        padding: 12px 16px; 
-        border-radius: 14px; 
-        text-align: center; 
-        font-weight: 600; 
-        margin-bottom: 16px; 
-        box-shadow: 0 6px 20px rgba(220, 38, 38, 0.4); 
-    }}
-
-    .login-card {{ 
-        background: linear-gradient(160deg, rgba(20, 25, 45, 0.9), rgba(10, 12, 24, 0.96)); 
-        backdrop-filter: blur(24px); 
-        padding: 32px; 
-        border-radius: 24px; 
-        max-width: 440px; 
-        margin: auto; 
-        margin-top: 50px; 
-        border: 1px solid rgba(255, 215, 0, 0.25); 
-        box-shadow: 0 20px 50px rgba(0,0,0,0.75); 
-    }}
-
-    h1, h2, h3, p, label {{ 
-        color: #F8FAFC !important; 
-        text-shadow: 0 2px 6px rgba(0,0,0,0.4); 
-    }}
-
-    [data-testid="stChatMessage"] {{ 
-        background: rgba(24, 32, 52, 0.9) !important; 
-        border-radius: 16px !important; 
-        padding: 14px !important; 
-        margin-bottom: 10px !important; 
-        border: 1px solid rgba(255, 215, 0, 0.12) !important; 
-        box-shadow: 0 4px 14px rgba(0,0,0,0.35); 
-    }}
-    [data-testid="stChatInput"] {{ 
-        background-color: rgba(24, 32, 52, 0.95) !important; 
-        border-radius: 28px !important; 
-        border: 1px solid rgba(255, 215, 0, 0.3) !important; 
-        padding: 4px 10px !important; 
-    }}
+    .stButton>button:hover {{ transform: translateY(-2px); box-shadow: 0 6px 20px rgba(255, 215, 0, 0.6); }}
+    .glass-card {{ background: rgba(255, 255, 255, 0.05); backdrop-filter: blur(10px); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 20px; padding: 25px; box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.37); margin-bottom: 25px; text-align: center; }}
+    .balance-banner {{ background: linear-gradient(135deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.02)); backdrop-filter: blur(10px); padding: 30px; border-radius: 20px; border-left: 8px solid #FFD700; text-align: center; margin-bottom: 25px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }}
+    .category-box {{ background: rgba(0, 0, 0, 0.5); padding: 20px; border-radius: 15px; text-align: center; border-bottom: 4px solid #FFD700; margin-bottom: 15px; box-shadow: 0 4px 15px rgba(0,0,0,0.3); }}
+    .category-box:hover {{ transform: scale(1.03); }}
+    .alert-banner {{ background: linear-gradient(90deg, #ff4d4d, #cc0000); color: white; padding: 15px; border-radius: 10px; text-align: center; font-weight: bold; margin-bottom: 20px; box-shadow: 0 4px 15px rgba(255, 77, 77, 0.4); }}
+    .login-card {{ background: rgba(20, 20, 35, 0.8); backdrop-filter: blur(20px); padding: 40px; border-radius: 20px; max-width: 450px; margin: auto; margin-top: 80px; border: 1px solid rgba(255, 255, 255, 0.1); box-shadow: 0 15px 35px rgba(0,0,0,0.6); }}
+    h1, h2, h3, p, label {{ color: #FFFFFF !important; font-weight: bold !important; text-shadow: 0 2px 4px rgba(0,0,0,0.5); }}
+    [data-testid="stChatMessage"] {{ background: rgba(32, 44, 51, 0.9) !important; border-radius: 15px !important; padding: 15px !important; margin-bottom: 10px !important; border: 1px solid rgba(255,255,255,0.05) !important; box-shadow: 0 4px 10px rgba(0,0,0,0.3); }}
+    [data-testid="stChatInput"] {{ background-color: rgba(42, 57, 66, 0.92) !important; border-radius: 28px !important; border: 1px solid rgba(255,255,255,0.18) !important; padding: 4px 8px !important; }}
     [data-testid="stChatInput"] textarea {{ color: white !important; }}
-
-    input, textarea, select {{ 
-        color: #FFFFFF !important; 
-        -webkit-text-fill-color: #FFFFFF !important; 
-        background-color: rgba(10, 14, 26, 0.75) !important; 
-        border: 1px solid rgba(255, 255, 255, 0.18) !important; 
-        border-radius: 12px !important; 
-    }}
-    input:focus, textarea:focus {{
-        border-color: #FFD700 !important;
-        box-shadow: 0 0 10px rgba(255, 215, 0, 0.25) !important;
-    }}
-    ::placeholder {{ color: #94A3B8 !important; }}
-
-    /* Dark Glass FullCalendar Theme */
-    .fc {{
-        background: linear-gradient(145deg, rgba(18, 24, 46, 0.95), rgba(10, 14, 28, 0.98)) !important;
-        color: #F8FAFC !important;
-        padding: 14px !important;
-        border-radius: 18px !important;
-        border: 1px solid rgba(255, 215, 0, 0.22) !important;
-        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6) !important;
-    }}
-    .fc a, .fc-col-header-cell-cushion, .fc-daygrid-day-number {{
-        color: #E2E8F0 !important;
-        text-decoration: none !important;
-        font-weight: 600 !important;
-    }}
-    .fc-toolbar-title {{
-        color: #FFD700 !important;
-        font-weight: 700 !important;
-        font-size: 18px !important;
-    }}
-    .fc-daygrid-day.fc-day-today {{
-        background-color: rgba(255, 215, 0, 0.12) !important;
-    }}
-    .fc-button-primary {{
-        background: linear-gradient(135deg, #FFD700, #FF9900) !important;
-        border: none !important;
-        color: #0B0F19 !important;
-        font-weight: 700 !important;
-        border-radius: 8px !important;
-    }}
-    .fc-event {{
-        border: none !important;
-        border-radius: 4px !important;
-        font-size: 11px !important;
-        font-weight: 700 !important;
-        padding: 1px 4px !important;
-        margin-top: 2px !important;
-    }}
-
-    /* Mobile-Friendly Compact View, Top Header Overlap Fix & Horizontal Row Fix */
-    @media (max-width: 768px) {{
-        [data-testid="stHorizontalBlock"] {{
-            flex-direction: row !important;
-            flex-wrap: nowrap !important;
-            gap: 6px !important;
-            align-items: stretch !important;
-        }}
-        [data-testid="stHorizontalBlock"] > div {{
-            min-width: 0 !important;
-            flex: 1 1 0 !important;
-        }}
-        .block-container {{
-            padding-top: 2.6rem !important;
-            padding-bottom: 1rem !important;
-            padding-left: 0.65rem !important;
-            padding-right: 0.65rem !important;
-        }}
-        .app-top-header {{
-            display: none !important;
-        }}
-        .balance-banner {{
-            padding: 16px !important;
-            margin-bottom: 12px !important;
-            border-radius: 18px !important;
-        }}
-        .balance-banner span:last-child {{
-            font-size: 32px !important;
-        }}
-        .glass-card {{
-            padding: 14px !important;
-            margin-bottom: 12px !important;
-            border-radius: 16px !important;
-        }}
-        .category-box {{
-            padding: 12px !important;
-            margin-bottom: 8px !important;
-        }}
-        .stButton>button {{
-            padding: 8px 4px !important;
-            font-size: 13px !important;
-            border-radius: 12px !important;
-            white-space: nowrap !important;
-        }}
-        .login-card {{
-            padding: 20px !important;
-            margin-top: 15px !important;
-        }}
-        h1 {{ font-size: 20px !important; }}
-        h2 {{ font-size: 17px !important; }}
-        h3 {{ font-size: 15px !important; }}
-    }}
+    input, textarea, select {{ color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important; background-color: rgba(0, 0, 0, 0.5) !important; border: 1px solid rgba(255, 255, 255, 0.2) !important; border-radius: 8px !important; }}
+    ::placeholder {{ color: #AAAAAA !important; }}
     </style>
 """, unsafe_allow_html=True)
 
@@ -748,10 +399,6 @@ if "ai_chat_key_id" not in st.session_state: st.session_state.ai_chat_key_id = 0
 if "last_voice_text" not in st.session_state: st.session_state.last_voice_text = ""
 if "last_heard_text" not in st.session_state: st.session_state.last_heard_text = ""
 if "ai_chat_history" not in st.session_state: st.session_state.ai_chat_history = []
-if "current_balance" not in st.session_state: st.session_state.current_balance = 0.0
-if "compact_mode" not in st.session_state: st.session_state.compact_mode = True
-if "active_page" not in st.session_state: st.session_state.active_page = "🏠 Dashboard"
-if "scanned_receipt_items" not in st.session_state: st.session_state.scanned_receipt_items = []
 
 if "signup_otp" not in st.session_state: st.session_state.signup_otp = None
 if "signup_otp_email" not in st.session_state: st.session_state.signup_otp_email = ""
@@ -788,7 +435,6 @@ def translate_to_english_label(text: str, default_label: str = "Expense") -> str
     mapping = {
         "ചായ": "Tea",
         "കാപ്പി": "Coffee",
-        "കോഫി": "Coffee",
         "ഭക്ഷണം": "Food",
         "ചിക്കൻ": "Chicken",
         "മീൻ": "Fish",
@@ -797,7 +443,6 @@ def translate_to_english_label(text: str, default_label: str = "Expense") -> str
         "യാത്ര": "Travel",
         "പെട്രോൾ": "Petrol",
         "വാടക": "Rent",
-        "തക്കാളി": "Tomato",
         "ജയ": "Jaya",
         "شاي": "Tea",
         "قهوة": "Coffee",
@@ -808,11 +453,11 @@ def translate_to_english_label(text: str, default_label: str = "Expense") -> str
     for k, v in mapping.items():
         if k in low:
             return v
-    if GROQ_API_KEY and get_user_flags(st.session_state.get("user", "")).get("ai_enabled", True) and re.search(r"[^\x00-\x7F]", raw):
+    if GROQ_API_KEY and re.search(r"[^\x00-\x7F]", raw):
         try:
             client = Groq(api_key=GROQ_API_KEY)
             resp = client.chat.completions.create(
-                model=TEXT_GROQ_MODEL,
+                model="openai/gpt-oss-120b",
                 messages=[
                     {"role": "system", "content": "Translate the given expense/item/name text into clean concise English (1 to 2 words). Fix voice transcription mistakes. Return ONLY the English text."},
                     {"role": "user", "content": raw}
@@ -827,259 +472,27 @@ def translate_to_english_label(text: str, default_label: str = "Expense") -> str
     cleaned = re.sub(r"[^\x00-\x7F]+", "", raw).strip()
     return cleaned if cleaned else default_label
 
-def categorize_item_label(item_str: str) -> str:
-    low = str(item_str or "").lower()
-    if any(w in low for w in ["food", "tea", "coffee", "biryani", "meal", "lunch", "dinner", "breakfast", "egg", "milk", "banana", "tomato", "veg", "vege", "bakery", "ഭക്ഷണം", "ചായ", "കോഫി", "ഹോട്ടൽ", "ബിരിയാണി", "തക്കാളി"]):
-        return "Food"
-    elif any(w in low for w in ["shop", "shope", "store", "supermarket", "grocery", "cat food", "കട", "സാധനങ്ങൾ", "സൂപ്പർമാർക്കറ്റ്"]):
-        return "Shop"
-    elif any(w in low for w in ["fish", "meat", "chicken", "mutton", "മീൻ", "ഇറച്ചി", "ചിക്കൻ"]):
-        return "Fish"
-    elif any(w in low for w in ["travel", "petrol", "fuel", "taxi", "bus", "metro", "auto", "യാത്ര", "പെട്രോൾ", "വണ്ടി", "ടാക്സി"]):
-        return "Travel"
-    elif any(w in low for w in ["rent", "room", "വാടക", "റൂം"]):
-        return "Rent"
-    return "Others"
+def get_active_web_app_url() -> str:
+    prof = db_get_user(st.session_state.get("user", ""))
+    if prof and prof.get("sheet_url"):
+        return prof["sheet_url"].strip()
+    return ""
 
-def scan_receipt_with_ai(image_file):
-    if not GROQ_API_KEY:
-        return {"error": "GROQ_API_KEY is missing."}
-    try:
-        image_bytes = image_file.getvalue() if hasattr(image_file, "getvalue") else image_file.read()
-        base64_image = base64.b64encode(image_bytes).decode("utf-8")
-        client = Groq(api_key=GROQ_API_KEY)
-
-        prompt = """
-        You are an AI receipt & handwritten bill scanner. Extract EVERY single expense line item shown in the image (do NOT only extract the last line!).
-        Ignore dates, headings, or total lines unless they are actual expense entries. Translate Malayalam/other text to clear English where helpful.
-        For each line item extract:
-        1. 'item': short clear item/shop name (string)
-        2. 'amount': numeric amount (number only)
-        3. 'date': YYYY-MM-DD format if visible on that row/bill, else null
-        4. 'category': Choose one: Food, Shop, Fish, Travel, Rent, Others
-
-        Return ONLY a valid JSON object in this exact format (no markdown, no extra text):
-        {
-          "items": [
-            {"item": "Vege", "amount": 60, "date": null, "category": "Food"},
-            {"item": "Fish", "amount": 50, "date": null, "category": "Fish"}
-          ]
-        }
-        """
-
-        last_err = None
-        for v_model in VISION_GROQ_MODELS:
-            try:
-                response = client.chat.completions.create(
-                    model=v_model,
-                    messages=[
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": prompt},
-                                {
-                                    "type": "image_url",
-                                    "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"},
-                                },
-                            ],
-                        }
-                    ],
-                )
-                result_text = (response.choices[0].message.content or "").strip()
-                json_match = re.search(r"\{.*\}", result_text, re.DOTALL)
-                raw_json = json_match.group(0) if json_match else result_text
-                parsed = json.loads(raw_json)
-
-                cleaned_items = []
-                if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
-                    for row in parsed["items"]:
-                        if isinstance(row, dict):
-                            itm_name = translate_to_english_label(str(row.get("item", "")).strip(), "Expense")
-                            raw_amt = row.get("amount", 0)
-                            amt_clean = re.sub(r"[^\d.]", "", str(raw_amt))
-                            amt_val = float(amt_clean) if amt_clean else 0.0
-                            cat_val = str(row.get("category", "")).strip()
-                            if cat_val not in ["Food", "Shop", "Fish", "Travel", "Rent", "Others"]:
-                                cat_val = categorize_item_label(itm_name)
-                            dt_val = row.get("date")
-                            if amt_val > 0 and itm_name:
-                                cleaned_items.append({
-                                    "item": itm_name,
-                                    "amount": amt_val,
-                                    "date": dt_val,
-                                    "category": cat_val
-                                })
-                elif isinstance(parsed, dict) and parsed.get("item") is not None:
-                    itm_name = translate_to_english_label(str(parsed.get("item", "Expense")).strip(), "Expense")
-                    amt_clean = re.sub(r"[^\d.]", "", str(parsed.get("amount", 0)))
-                    amt_val = float(amt_clean) if amt_clean else 0.0
-                    cat_val = str(parsed.get("category", "Others")).strip()
-                    if cat_val not in ["Food", "Shop", "Fish", "Travel", "Rent", "Others"]:
-                        cat_val = categorize_item_label(itm_name)
-                    if amt_val > 0:
-                        cleaned_items.append({
-                            "item": itm_name,
-                            "amount": amt_val,
-                            "date": parsed.get("date"),
-                            "category": cat_val
-                        })
-
-                if not cleaned_items:
-                    return {"error": "No valid line items with amounts could be read from the image."}
-
-                return {"items": cleaned_items}
-            except Exception as err:
-                last_err = err
-                err_low = str(err).lower()
-                if any(k in err_low for k in ["model_not_found", "404", "decommissioned", "does not exist"]):
-                    continue
-                raise
-
-        return {"error": str(last_err)}
-    except Exception as e:
-        return {"error": str(e)}
-
-def build_full_financial_context(df_exp: pd.DataFrame, df_d: pd.DataFrame) -> str:
-    now_gst = datetime.now(GST)
-    eng_now = now_gst.strftime("%d %b %Y %H:%M:%S")
-    today_str = now_gst.strftime("%Y-%m-%d")
-    month_key = now_gst.strftime("%Y-%m")
-    days_in_month = py_calendar.monthrange(now_gst.year, now_gst.month)[1]
-    remaining_days = max(1, days_in_month - now_gst.day + 1)
-
-    t_in = float(df_exp["Credit"].sum()) if not df_exp.empty else 0.0
-    t_out = float(df_exp["Debit"].sum()) if not df_exp.empty else 0.0
-    bal = t_in - t_out
-
-    today_crd = 0.0
-    today_deb = 0.0
-    month_crd = 0.0
-    month_deb = 0.0
-    cat_summary_str = "No expense categories yet."
-    month_cat_summary_str = "No current month category expenses yet."
-    recent_str = "No recent transactions."
-    all_tx_lines = []
-
-    if not df_exp.empty and "Date" in df_exp.columns:
-        valid_df = df_exp.dropna(subset=["Date"]).copy()
-        if not valid_df.empty:
-            valid_df = valid_df.sort_values(by="Date", ascending=False)
-            valid_df["DayKey"] = valid_df["Date"].dt.strftime("%Y-%m-%d")
-            valid_df["MonthKey"] = valid_df["Date"].dt.strftime("%Y-%m")
-            valid_df["Cat"] = valid_df["Item"].apply(categorize_item_label)
-
-            t_rows = valid_df[valid_df["DayKey"] == today_str]
-            today_crd = float(t_rows["Credit"].sum()) if not t_rows.empty else 0.0
-            today_deb = float(t_rows["Debit"].sum()) if not t_rows.empty else 0.0
-
-            m_rows = valid_df[valid_df["MonthKey"] == month_key]
-            month_crd = float(m_rows["Credit"].sum()) if not m_rows.empty else 0.0
-            month_deb = float(m_rows["Debit"].sum()) if not m_rows.empty else 0.0
-
-            cat_totals = valid_df.groupby("Cat")["Debit"].sum().to_dict()
-            cat_parts = [f"{k}: ₹{v:,.2f}" for k, v in cat_totals.items() if v > 0]
-            if cat_parts:
-                cat_summary_str = ", ".join(cat_parts)
-
-            if not m_rows.empty:
-                m_cat_totals = m_rows.groupby("Cat")["Debit"].sum().to_dict()
-                m_cat_parts = [f"{k}: ₹{v:,.2f}" for k, v in m_cat_totals.items() if v > 0]
-                if m_cat_parts:
-                    month_cat_summary_str = ", ".join(m_cat_parts)
-
-            tail_df = valid_df.head(8)
-            rec_list = []
-            for _, r in tail_df.iterrows():
-                dt_lbl = r["Date"].strftime("%d %b %Y")
-                if float(r["Debit"]) > 0:
-                    rec_list.append(f"[{dt_lbl}] {r['Item']} ({r['Cat']}) - Debit ₹{float(r['Debit']):,.2f}")
-                if float(r["Credit"]) > 0:
-                    rec_list.append(f"[{dt_lbl}] {r['Item']} - Credit ₹{float(r['Credit']):,.2f}")
-            if rec_list:
-                recent_str = " | ".join(rec_list)
-
-            for _, r in valid_df.head(60).iterrows():
-                dt_iso = r["Date"].strftime("%Y-%m-%d")
-                dt_disp = r["Date"].strftime("%d %b %Y")
-                deb_v = float(r["Debit"])
-                crd_v = float(r["Credit"])
-                cat_v = r["Cat"]
-                itm_v = str(r["Item"])
-                if deb_v > 0:
-                    all_tx_lines.append(f"{dt_iso} ({dt_disp}) | {cat_v} | {itm_v} | Debit: ₹{deb_v:,.2f}")
-                if crd_v > 0:
-                    all_tx_lines.append(f"{dt_iso} ({dt_disp}) | {cat_v} | {itm_v} | Credit: ₹{crd_v:,.2f}")
-
-    safe_daily_spend = max(0.0, bal / remaining_days) if bal > 0 else 0.0
-    month_net = month_crd - month_deb
-    today_net = today_crd - today_deb
-
-    lent_pending = 0.0
-    borrowed_pending = 0.0
-    debt_lines = []
-    if df_d is not None and not df_d.empty:
-        pend = df_d[df_d["Status"] == "Pending"] if "Status" in df_d.columns else df_d
-        if not pend.empty:
-            lent_pending = float(pend[pend["Type"].astype(str).str.contains("Lent", case=False, na=False)]["Amount"].sum())
-            borrowed_pending = float(pend[pend["Type"].astype(str).str.contains("Borrowed", case=False, na=False)]["Amount"].sum())
-            for _, dr in pend.head(20).iterrows():
-                d_id = dr.get("ID", "")
-                debt_lines.append(f"[ID: {d_id}] {dr['Name']} ({dr['Type']}: ₹{float(dr['Amount']):,.2f})")
-
-    debt_summary_str = (
-        f"Pending Lent (Receivable): ₹{lent_pending:,.2f}, Pending Borrowed (Payable): ₹{borrowed_pending:,.2f}, "
-        f"Net Debt Position (Lent - Borrowed): ₹{lent_pending - borrowed_pending:,.2f}."
-    )
-    if debt_lines:
-        debt_summary_str += " Items: " + ", ".join(debt_lines)
-
-    tx_ledger_str = "\n".join(all_tx_lines) if all_tx_lines else "No transactions available."
-
-    return (
-        f"Current Date/Time (GST): {eng_now} (ISO Date: {today_str}). "
-        f"Overall Totals -> Available Balance: ₹{bal:,.2f}, Total Credit: ₹{t_in:,.2f}, Total Debit: ₹{t_out:,.2f}. "
-        f"Today ({now_gst.strftime('%d %b %Y')}) -> Today Credit: ₹{today_crd:,.2f}, Today Debit: ₹{today_deb:,.2f}, Today Net: ₹{today_net:,.2f}. "
-        f"Current Month ({now_gst.strftime('%B %Y')}) -> Month Credit: ₹{month_crd:,.2f}, Month Debit: ₹{month_deb:,.2f}, Month Net: ₹{month_net:,.2f}, Month Category Debits: {month_cat_summary_str}. "
-        f"Daily Math & Budget -> Remaining days in month (including today): {remaining_days}, Suggested Safe Daily Spend (Available Balance / Remaining Days): ₹{safe_daily_spend:,.2f}/day. "
-        f"All-Time Category Debit Totals -> {cat_summary_str}. "
-        f"Debts -> {debt_summary_str} "
-        f"Recent Transactions -> {recent_str}. "
-        f"\nTRANSACTION LEDGER FOR DATE-RANGE & CATEGORY QUERIES (YYYY-MM-DD | Category | Item | Type/Amount):\n{tx_ledger_str}"
-    )
+def get_active_csv_url() -> str:
+    prof = db_get_user(st.session_state.get("user", ""))
+    if prof and prof.get("csv_url"):
+        return prof["csv_url"].strip()
+    return ""
 
 def send_whatsapp_auto(msg):
-    account_sid = (st.secrets.get("TWILIO_ACCOUNT_SID", "") or "").strip()
-    auth_token = (st.secrets.get("TWILIO_AUTH_TOKEN", "") or "").strip()
-    from_wa = (st.secrets.get("TWILIO_WHATSAPP_FROM", "whatsapp:+14155238886") or "").strip()
-    wa_to_raw = (st.secrets.get("DEFAULT_WA_PHONE", WA_PHONE) or "").strip()
-
-    if not account_sid or not auth_token or not wa_to_raw:
-        return False
-
-    clean_to = wa_to_raw
-    if not clean_to.startswith("whatsapp:"):
-        clean_to = f"whatsapp:+{clean_to.lstrip('+')}"
-
-    if not from_wa.startswith("whatsapp:"):
-        from_wa = f"whatsapp:+{from_wa.lstrip('+')}"
-
     try:
-        client = Client(account_sid, auth_token)
-        client.messages.create(from_=from_wa, body=msg, to=clean_to)
-        return True
-    except Exception as e:
-        err_str = str(e)
-        if "429" in err_str or "50 daily limit" in err_str.lower():
-            return False
-        st.warning(f"⚠️ WhatsApp അയക്കാൻ കഴിഞ്ഞില്ല: {e}")
-        return False
-
-def compute_updated_balance(amount_val, entry_type) -> float:
-    base_bal = float(st.session_state.get("current_balance", 0.0) or 0.0)
-    amt_num = float(amount_val or 0.0)
-    if str(entry_type).strip().lower() == "credit":
-        return base_bal + amt_num
-    return base_bal - amt_num
+        account_sid = st.secrets.get("TWILIO_ACCOUNT_SID", "")
+        auth_token = st.secrets.get("TWILIO_AUTH_TOKEN", "")
+        if account_sid and auth_token and WA_PHONE:
+            client = Client(account_sid, auth_token)
+            client.messages.create(from_='whatsapp:+14155238886', body=msg, to=f'whatsapp:+{WA_PHONE}')
+    except Exception:
+        pass
 
 def parse_mixed_dates(date_series):
     parsed = []
@@ -1090,54 +503,10 @@ def parse_mixed_dates(date_series):
         parsed.append(dt)
     return pd.Series(parsed)
 
-def filter_rows_for_user(df: pd.DataFrame, username: str) -> pd.DataFrame:
-    if df is None or df.empty:
-        return df
-    if is_admin_user(username):
-        return df.copy()
-    sender_col = None
-    for col in df.columns:
-        if str(col).strip().lower() in ["sender", "user", "username", "owner"]:
-            sender_col = col
-            break
-    if not sender_col:
-        return df.copy()
-    u = (username or "").strip().lower()
-    u_prefix = u.split("@", 1)[0]
-    s_vals = df[sender_col].fillna("").astype(str).str.strip().str.lower()
-    return df[s_vals.isin([u, u_prefix, ""])].copy()
-
 @st.cache_data(ttl=5)
-def load_data(csv_url="", current_user="", sheet_enabled=True, cache_buster=0):
-    if not sheet_enabled:
-        return pd.DataFrame(columns=['Date', 'Item', 'Debit', 'Credit'])
-    u = (current_user or "").strip().lower()
-
-    if DIRECT_WEB_APP_URL and u:
-        try:
-            resp = requests.post(
-                DIRECT_WEB_APP_URL,
-                json={"action": "get_user_data", "sender": u, "email": u},
-                timeout=15
-            )
-            res = resp.json()
-            if res.get("ok"):
-                if res.get("sheetUrl"):
-                    st.session_state[f"user_sheet_url_{u}"] = str(res["sheetUrl"]).strip()
-                rows = res.get("rows", [])
-                if not rows:
-                    return pd.DataFrame(columns=['Date', 'Item', 'Debit', 'Credit'])
-                df = pd.DataFrame(rows)
-                df.columns = df.columns.str.strip()
-                df['Date'] = parse_mixed_dates(df['Date'])
-                df['Debit'] = pd.to_numeric(df['Debit'], errors='coerce').fillna(0)
-                df['Credit'] = pd.to_numeric(df['Credit'], errors='coerce').fillna(0)
-                return df
-        except Exception:
-            pass
-
+def load_data(active_csv_url="", cache_buster=0):
     try:
-        target_csv = (csv_url or DIRECT_CSV_URL or "").strip()
+        target_csv = (active_csv_url or "").strip()
         if not target_csv:
             return pd.DataFrame(columns=['Date', 'Item', 'Debit', 'Credit'])
         sep = "&" if "?" in target_csv else "?"
@@ -1146,69 +515,26 @@ def load_data(csv_url="", current_user="", sheet_enabled=True, cache_buster=0):
         df['Date'] = parse_mixed_dates(df['Date'])
         df['Debit'] = pd.to_numeric(df['Debit'], errors='coerce').fillna(0)
         df['Credit'] = pd.to_numeric(df['Credit'], errors='coerce').fillna(0)
-        return filter_rows_for_user(df, current_user)
+        return df
     except Exception:
         return pd.DataFrame(columns=['Date', 'Item', 'Debit', 'Credit'])
 
 @st.cache_data(ttl=5)
-def load_debts_data(csv_url="", current_user="", sheet_enabled=True, cache_buster=0):
-    if not sheet_enabled:
-        return pd.DataFrame(columns=['ID', 'Name', 'Type', 'Amount', 'Date', 'Status', 'Sender'])
-    u = (current_user or "").strip().lower()
-
-    if DIRECT_WEB_APP_URL and u:
-        try:
-            resp = requests.post(
-                DIRECT_WEB_APP_URL,
-                json={"action": "get_user_debts", "sender": u, "email": u},
-                timeout=15
-            )
-            res = resp.json()
-            if res.get("ok") and isinstance(res.get("rows"), list):
-                rows = res.get("rows", [])
-                if not rows:
-                    return pd.DataFrame(columns=['ID', 'Name', 'Type', 'Amount', 'Date', 'Status', 'Sender'])
-                df = pd.DataFrame(rows)
-                df.columns = df.columns.str.strip()
-                df['Amount'] = pd.to_numeric(df['Amount'], errors='coerce').fillna(0)
-                return df
-        except Exception:
-            pass
-
+def load_debts_data(active_csv_url="", cache_buster=0):
     try:
-        target_csv = (csv_url or DIRECT_CSV_URL or "").strip()
+        target_csv = (active_csv_url or "").strip()
         if not target_csv:
             return pd.DataFrame(columns=['ID', 'Name', 'Type', 'Amount', 'Date', 'Status', 'Sender'])
         sep = "&" if "?" in target_csv else "?"
         df = pd.read_csv(f"{target_csv}{sep}r={random.randint(1,999999)}_{cache_buster}")
         df.columns = df.columns.str.strip()
         df['Amount'] = pd.to_numeric(df['Amount'], errors='coerce').fillna(0)
-        return filter_rows_for_user(df, current_user)
+        return df
     except Exception:
         return pd.DataFrame(columns=['ID', 'Name', 'Type', 'Amount', 'Date', 'Status', 'Sender'])
 
 def refresh_user_sheet_cache():
     st.cache_data.clear()
-
-def get_real_time_sheet_balance(username: str, fallback_bal: float = 0.0) -> float:
-    u = (username or "").strip().lower()
-    if not u:
-        return float(fallback_bal or 0.0)
-
-    time.sleep(0.6)
-    refresh_user_sheet_cache()
-    fresh_df = load_data(
-        DIRECT_CSV_URL,
-        current_user=u,
-        sheet_enabled=get_user_flags(u).get("sheet_enabled", True),
-        cache_buster=random.randint(1000, 999999)
-    )
-    if fresh_df is not None and not fresh_df.empty:
-        c_sum = float(pd.to_numeric(fresh_df["Credit"], errors="coerce").fillna(0).sum())
-        d_sum = float(pd.to_numeric(fresh_df["Debit"], errors="coerce").fillna(0).sum())
-        return c_sum - d_sum
-
-    return float(fallback_bal or 0.0)
 
 def create_pdf(df):
     try:
@@ -1239,194 +565,147 @@ def create_pdf(df):
     except Exception:
         return None
 
-def save_single_sheet_row(item, amount, category="Others", entry_type="Debit", entry_date=None):
-    curr_u = st.session_state.get("user", "").strip().lower()
-    if not get_user_flags(curr_u).get("sheet_enabled", True):
-        return False, "Sheet access is currently turned off by Admin for this account.", None
-
-    eng_item = translate_to_english_label(item, "Expense")
-    eng_cat = translate_to_english_label(category, "Others")
-    eng_date = format_english_datetime(entry_date)
-    amt_num = float(amount or 0.0)
-
-    payload = {
-        "action": "add_entry",
-        "item": eng_item,
-        "amount": amt_num,
-        "category": eng_cat,
-        "type": entry_type,
-        "date": eng_date,
-        "sender": curr_u,
-        "email": curr_u
-    }
-    if DIRECT_WEB_APP_URL:
-        resp = requests.post(DIRECT_WEB_APP_URL, json=payload, timeout=15)
-        try:
-            res = resp.json()
-            if res.get("sheetUrl"):
-                st.session_state[f"user_sheet_url_{curr_u}"] = str(res["sheetUrl"]).strip()
-        except Exception:
-            pass
-
-    approx_bal = compute_updated_balance(amt_num, entry_type)
-    st.session_state.current_balance = approx_bal
-    return True, f"{eng_item} - ₹{amt_num:,.2f} ({entry_type})", approx_bal
-
 def add_new_entry(item, amount, category="Others", type="Debit", entry_date=None):
     try:
-        curr_u = st.session_state.get("user", "").strip().lower()
-        ok, _, approx_bal = save_single_sheet_row(item, amount, category, type, entry_date)
-        if not ok:
-            return False, approx_bal
-
-        real_bal = get_real_time_sheet_balance(curr_u, fallback_bal=approx_bal or 0.0)
-        st.session_state.current_balance = real_bal
+        target_url = get_active_web_app_url()
         eng_item = translate_to_english_label(item, "Expense")
+        eng_cat = translate_to_english_label(category, "Others")
         eng_date = format_english_datetime(entry_date)
-        amt_num = float(amount or 0.0)
-
-        send_whatsapp_auto(
-            f"✅ *AI Entry Added*\n👤 User: {curr_u}\n📝 Item: {eng_item}\n💰 Amt: ₹{amt_num:,.2f}\n💳 *Available Balance: ₹{real_bal:,.2f}*\n📅 Date: {eng_date}"
-        )
-        return True, f"Entry saved to your sheet: {eng_item} - ₹{amt_num:,.2f} ({type}) | Balance: ₹{real_bal:,.2f}"
+        payload = {
+            "item": eng_item,
+            "amount": amount,
+            "category": eng_cat,
+            "type": type,
+            "date": eng_date
+        }
+        if target_url:
+            requests.post(target_url, json=payload, timeout=10)
+            refresh_user_sheet_cache()
+        send_whatsapp_auto(f"✅ *AI Entry Added*\n📝 Item: {eng_item}\n💰 Amt: ₹{amount}\n📅 Date: {eng_date}")
+        return True, f"Entry saved to sheet: {eng_item} - ₹{amount} ({type})"
     except Exception as e:
         return False, f"Failed to save to sheet: {str(e)}"
 
-def add_bulk_entries(items_list):
+def add_multiple_entries(entries_list):
+    results = []
     try:
-        curr_u = st.session_state.get("user", "").strip().lower()
-        if not get_user_flags(curr_u).get("sheet_enabled", True):
-            return False, "Sheet access is currently turned off by Admin for this account."
-        if not items_list:
-            return False, "No items selected to save."
-
-        saved_lines = []
-        total_amt = 0.0
-        for row in items_list:
-            itm = row.get("item", "Expense")
-            amt = float(row.get("amount", 0) or 0)
-            cat = row.get("category", "Others")
-            ty = row.get("type", "Debit")
-            dt_v = row.get("date")
-            if amt > 0:
-                ok, desc_txt, _ = save_single_sheet_row(itm, amt, cat, ty, dt_v)
-                if ok:
-                    saved_lines.append(f"• {desc_txt}")
-                    total_amt += amt if ty == "Debit" else -amt
-
-        real_bal = get_real_time_sheet_balance(
-            curr_u,
-            fallback_bal=float(st.session_state.get("current_balance", 0.0) or 0.0)
-        )
-        st.session_state.current_balance = real_bal
-
-        send_whatsapp_auto(
-            f"🧾 *Bill Items Added ({len(saved_lines)} items)*\n👤 User: {curr_u}\n"
-            + "\n".join(saved_lines[:15])
-            + f"\n💳 *Available Balance: ₹{real_bal:,.2f}*"
-        )
-        return True, f"Saved {len(saved_lines)} bill items to your Google Sheet! | Balance: ₹{real_bal:,.2f}"
+        target_url = get_active_web_app_url()
+        for entry in entries_list:
+            item = translate_to_english_label(entry.get('item', 'Expense'), 'Expense')
+            amount = entry.get('amount', 0)
+            category = translate_to_english_label(entry.get('category', 'Others'), 'Others')
+            entry_type = entry.get('type', 'Debit')
+            entry_date = format_english_datetime(entry.get('date'))
+            payload = {
+                "item": item,
+                "amount": amount,
+                "category": category,
+                "type": entry_type,
+                "date": entry_date
+            }
+            if target_url:
+                requests.post(target_url, json=payload, timeout=10)
+            results.append(f'{item} - ₹{amount}')
+        if target_url:
+            refresh_user_sheet_cache()
+        summary_text = '\n'.join([f'• {r}' for r in results])
+        send_whatsapp_auto(f'✅ *AI Multi-Entries Added*\n{summary_text}')
+        return True, f"Saved {len(results)} entries to sheet: " + ", ".join(results)
     except Exception as e:
-        return False, f"Failed to save bill items: {str(e)}"
+        return False, f"Failed to save entries: {str(e)}"
 
 def add_debt_via_ai(name, type, amount, date=None):
     try:
-        curr_u = st.session_state.get("user", "").strip().lower()
-        if not get_user_flags(curr_u).get("sheet_enabled", True):
-            return False, "Sheet access is currently turned off by Admin for this account."
+        target_url = get_active_web_app_url()
         eng_name = translate_to_english_label(name, "Person")
         eng_type = "Lent" if "Lent" in str(type) or "കൊടുത്ത" in str(type) else "Borrowed"
         eng_date_str = " ".join(format_english_datetime(date).split(" ")[0:3])
-        amt_num = float(amount or 0.0)
         payload = {
             "action": "add_debt",
             "name": eng_name,
             "type": eng_type,
-            "amount": amt_num,
-            "date": eng_date_str,
-            "sender": curr_u,
-            "email": curr_u
+            "amount": amount,
+            "date": eng_date_str
         }
-        if DIRECT_WEB_APP_URL:
-            requests.post(DIRECT_WEB_APP_URL, json=payload, timeout=15)
-
-        curr_bal = get_real_time_sheet_balance(curr_u, fallback_bal=float(st.session_state.get("current_balance", 0.0) or 0.0))
-        st.session_state.current_balance = curr_bal
-
-        send_whatsapp_auto(
-            f"🤝 *AI Debt Added*\n👤 Person: {eng_name}\n📌 Type: {eng_type}\n💰 Amt: ₹{amt_num:,.2f}\n💳 *Available Balance: ₹{curr_bal:,.2f}*"
-        )
-        return True, f"Debt saved to sheet: {eng_type} - {eng_name} - ₹{amt_num:,.2f}"
+        if target_url:
+            requests.post(target_url, json=payload, timeout=10)
+            refresh_user_sheet_cache()
+        send_whatsapp_auto(f"🤝 *AI Debt Added*\n👤 Person: {eng_name}\n📌 Type: {eng_type}\n💰 Amt: ₹{amount}")
+        return True, f"Debt saved to sheet: {eng_type} - {eng_name} - ₹{amount}"
     except Exception as e:
         return False, f"Failed to save debt: {str(e)}"
 
-def settle_debt_via_ai(debt_id="", person_name="", amount=None, df_debts=None):
-    try:
-        curr_u = st.session_state.get("user", "").strip().lower()
-        if not get_user_flags(curr_u).get("sheet_enabled", True):
-            return False, "Sheet access is currently turned off by Admin for this account."
-
-        target_id = str(debt_id or "").strip()
-        matched_name = translate_to_english_label(person_name, "Person") if person_name else ""
-        matched_amt = None
-
-        if df_debts is not None and not df_debts.empty:
-            pend = df_debts[df_debts["Status"] == "Pending"].copy() if "Status" in df_debts.columns else df_debts.copy()
-            if not pend.empty:
-                if target_id:
-                    id_match = pend[pend["ID"].astype(str).str.strip() == target_id]
-                    if not id_match.empty:
-                        row0 = id_match.iloc[0]
-                        matched_name = str(row0.get("Name", matched_name or "Person"))
-                        matched_amt = float(row0.get("Amount", 0) or 0)
-
-                if not target_id and person_name:
-                    q_low = person_name.strip().lower()
-                    name_matches = pend[pend["Name"].astype(str).str.lower().str.contains(re.escape(q_low), na=False)]
-                    if name_matches.empty and matched_name:
-                        m_low = matched_name.lower()
-                        name_matches = pend[pend["Name"].astype(str).str.lower().str.contains(re.escape(m_low), na=False)]
-
-                    if not name_matches.empty:
-                        if amount is not None and float(amount) > 0:
-                            amt_matches = name_matches[name_matches["Amount"].astype(float) == float(amount)]
-                            chosen = amt_matches.iloc[0] if not amt_matches.empty else name_matches.iloc[0]
-                        else:
-                            chosen = name_matches.iloc[0]
-                        target_id = str(chosen.get("ID", "")).strip()
-                        matched_name = str(chosen.get("Name", matched_name))
-                        matched_amt = float(chosen.get("Amount", 0) or 0)
-
-        if not target_id and not matched_name:
-            return False, "No matching pending debt found to settle."
-
-        payload = {
-            "action": "settle_debt",
-            "id": target_id,
-            "name": matched_name,
-            "sender": curr_u,
-            "email": curr_u
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "add_new_entry",
+            "description": "Add a single expense or income in English when item and amount are clear",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "item": {"type": "string", "description": "Item name translated to clean English"},
+                    "amount": {"type": "number"},
+                    "category": {"type": "string", "description": "Food, Shop, Fish, Travel, Rent, Others"},
+                    "type": {"type": "string", "enum": ["Debit", "Credit"]},
+                    "date": {"type": "string", "description": "English date format e.g. 21 Nov 2026 20:47:00"}
+                },
+                "required": ["item", "amount"]
+            }
         }
-        if DIRECT_WEB_APP_URL:
-            requests.post(DIRECT_WEB_APP_URL, json=payload, timeout=15)
-
-        amt_str = f" (₹{matched_amt:,.2f})" if matched_amt is not None else ""
-        curr_bal = get_real_time_sheet_balance(curr_u, fallback_bal=float(st.session_state.get("current_balance", 0.0) or 0.0))
-        st.session_state.current_balance = curr_bal
-
-        send_whatsapp_auto(
-            f"✅ *AI Debt Settled*\n👤 Person: {matched_name}{amt_str}\n💳 *Available Balance: ₹{curr_bal:,.2f}*"
-        )
-        return True, f"Debt settled for {matched_name}{amt_str}."
-    except Exception as e:
-        return False, f"Failed to settle debt: {str(e)}"
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_multiple_entries",
+            "description": "Add multiple expenses in English",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "entries_list": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "item": {"type": "string"},
+                                "amount": {"type": "number"},
+                                "category": {"type": "string"},
+                                "type": {"type": "string", "enum": ["Debit", "Credit"]},
+                                "date": {"type": "string"}
+                            },
+                            "required": ["item", "amount"]
+                        }
+                    }
+                },
+                "required": ["entries_list"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_debt_entry",
+            "description": "Add money lent or borrowed to Debt Tracker in English",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Person name in English"},
+                    "type": {"type": "string", "enum": ["Lent", "Borrowed"]},
+                    "amount": {"type": "number"},
+                    "date": {"type": "string"}
+                },
+                "required": ["name", "type", "amount"]
+            }
+        }
+    }
+]
 
 # --- 🔒 LOGIN, PERMANENT SINGLE-REGISTRATION SIGN UP & FORGOT PASSWORD (OTP) ---
 if not st.session_state.auth:
     _, mid, _ = st.columns([1, 2, 1])
     with mid:
         st.markdown('<div class="login-card">', unsafe_allow_html=True)
-        st.subheader("💎 PAICHI EXPENSES")
+        st.subheader("🔐 PAICHI EXPENSES")
 
         mode_tab1, mode_tab2 = st.tabs(["🔑 Login", "📝 Sign Up"])
 
@@ -1540,14 +819,11 @@ if not st.session_state.auth:
                         elif s_pass != s_confirm:
                             st.error("❌ Passwords do not match.")
                         else:
-                            created_entry = db_create_user(s_user, s_pass)
-                            created_sheet_url = init_user_sheet_on_signup(s_user)
+                            created_entry = db_create_user(s_user, s_pass, "", "")
                             st.session_state.signup_otp = None
                             st.session_state.signup_otp_email = ""
                             st.session_state.signup_otp_verified = False
                             refresh_user_sheet_cache()
-                            if created_sheet_url:
-                                st.success(f"✅ നിങ്ങളുടെ സ്വന്തം Google Sheet തയ്യാറായി: {created_sheet_url}")
                             st.info("📌 Add this entry to `USERS_DATA` in Secrets to keep the account across reboots:")
                             st.code(json.dumps(created_entry, indent=2), language="json")
                             set_persistent_login(s_user)
@@ -1556,5 +832,528 @@ if not st.session_state.auth:
         st.markdown('</div>', unsafe_allow_html=True)
 
 else:
-    ensure_user_flags(st.session_state.user)
-    RUNTIME_CTRL["active_users"][st.session_state.user] = datetime.no
+    user_profile = db_get_user(st.session_state.user) or {}
+    active_csv = get_active_csv_url()
+    df = load_data(active_csv)
+    t_in, t_out = (df['Credit'].sum(), df['Debit'].sum()) if not df.empty else (0.0, 0.0)
+    bal = t_in - t_out
+
+    st.sidebar.caption(f"👤 {format_display_name(st.session_state.user)}")
+
+    with st.sidebar.expander("🔗 Link Sheet (One-Time)"):
+        has_locked_links = (
+            user_profile.get("links_locked") == 1
+            or bool((user_profile.get("sheet_url") or "").strip())
+            or bool((user_profile.get("csv_url") or "").strip())
+        )
+        if has_locked_links:
+            st.info("🔒 Sheet links are already submitted and permanently locked.")
+        else:
+            sb_sheet = st.text_input("Sheet Web App Link", key="sb_sheet_url", placeholder="https://script.google.com/macros/s/.../exec").strip()
+            sb_csv = st.text_input("Sheet CSV Link", key="sb_csv_url", placeholder="https://docs.google.com/spreadsheets/d/.../export?format=csv").strip()
+            if st.button("SUBMIT LINK ONCE 🔒", key="btn_sb_link_once"):
+                ok_l, msg_l = db_bind_links_once(st.session_state.user, sb_sheet, sb_csv)
+                if ok_l:
+                    refresh_user_sheet_cache()
+                    st.success(f"✅ {msg_l}")
+                    time.sleep(1)
+                    st.rerun()
+                else:
+                    st.error(f"❌ {msg_l}")
+
+    with st.sidebar.expander("⚙️ Settings"):
+        if st.button("🔄 Sync Data"):
+            refresh_user_sheet_cache()
+            st.rerun()
+
+        st.session_state.custom_alert_text = st.text_area("Alert Message", value=st.session_state.custom_alert_text)
+        st.session_state.low_limit = st.number_input("Low Balance Limit (₹)", value=st.session_state.low_limit)
+
+    menu = ["🏠 Dashboard", "💰 Add Entry", "📅 Calendar", "📊 Report", "🔍 History", "🤝 Debt Tracker", "🤖 AI Chat", "🧠 My AI Buddy"]
+    page = st.sidebar.radio("Menu", menu)
+    if st.sidebar.button("Logout"):
+        clear_persistent_login()
+        st.rerun()
+
+    # --- DASHBOARD ---
+    if page == "🏠 Dashboard":
+        if bal < st.session_state.low_limit:
+            st.markdown(f'<div class="alert-banner">⚠️ Low Balance Alert: {st.session_state.custom_alert_text} (₹{bal:,.2f})!</div>', unsafe_allow_html=True)
+
+        st.markdown(f'<div class="balance-banner"><span style="font-size:22px; color:#E0B0FF; letter-spacing: 2px;">AVAILABLE BALANCE</span><br><span style="font-size:50px; color:#FFD700; font-family: monospace;">₹{bal:,.2f}</span></div>', unsafe_allow_html=True)
+        st.title("Financial Overview")
+        st.markdown(f'<div class="glass-card"><h2 style="color:#00FF00;">Credit: ₹{t_in:,.2f}</h2><h2 style="color:#FF3131;">Debit: ₹{t_out:,.2f}</h2></div>', unsafe_allow_html=True)
+
+        if not df.empty and 'Item' in df.columns:
+            def extract_cat(x):
+                item_text = str(x).lower()
+                if any(w in item_text for w in ["food", "tea", "coffee", "biryani", "ഭക്ഷണം", "ചായ", "ഹോട്ടൽ", "ബിരിയാണി"]): return "Food"
+                elif any(w in item_text for w in ["shop", "store", "supermarket", "കട", "സാധനങ്ങൾ", "സൂപ്പർമാർക്കറ്റ്"]): return "Shop"
+                elif any(w in item_text for w in ["fish", "meat", "chicken", "മീൻ", "ഇറച്ചി", "ചിക്കൻ"]): return "Fish"
+                elif any(w in item_text for w in ["travel", "petrol", "fuel", "taxi", "യാത്ര", "പെട്രോൾ", "വണ്ടി", "ടാക്സി"]): return "Travel"
+                elif any(w in item_text for w in ["rent", "room", "വാടക", "റൂം"]): return "Rent"
+                return "Others"
+            df['Cat'] = df['Item'].apply(extract_cat)
+            cats = df.groupby('Cat')['Debit'].sum().to_dict()
+            cols = st.columns(3)
+            for idx, (c_name, c_amt) in enumerate(cats.items()):
+                if c_amt > 0:
+                    with cols[idx % 3]:
+                        st.markdown(f'<div class="category-box"><span style="color:#aaa;">Total {c_name}</span><br><span style="font-size:24px; color:#FFF;">₹{c_amt:,.2f}</span></div>', unsafe_allow_html=True)
+
+    # --- ADD ENTRY ---
+    elif page == "💰 Add Entry":
+        st.title("Smart Voice Entry 🎙️")
+        v_raw = speech_to_text(language='ml-IN', key='voice_v9')
+        v_cat, v_amt, v_desc, v_type = "Others", "", "", "Debit"
+
+        if v_raw:
+            raw = v_raw.lower().replace('.', '').replace(',', '')
+            nums = re.findall(r'\d+', raw)
+            v_amt = nums[0] if nums else ""
+            raw_desc = re.sub(r'\d+', '', raw).strip()
+            v_desc = translate_to_english_label(raw_desc, "Expense")
+            if any(x in raw for x in ["food", "tea", "coffee", "biryani", "ഭക്ഷണം", "ചായ", "ഹോട്ടൽ", "ബിരിയാണി"]): v_cat = "Food"
+            elif any(x in raw for x in ["shop", "കട"]): v_cat = "Shop"
+            elif any(x in raw for x in ["fish", "chicken", "മീൻ", "ചിക്കൻ"]): v_cat = "Fish"
+            elif any(x in raw for x in ["travel", "petrol", "പെട്രോൾ", "വണ്ടി"]): v_cat = "Travel"
+            if any(x in raw for x in ["credit", "received", "salary", "കിട്ടി", "വന്നു", "തന്നു"]): v_type = "Credit"
+
+        with st.form("entry_form", clear_on_submit=True):
+            it = st.text_input("Description", value=v_desc)
+            am_str = st.text_input("Amount", value=str(v_amt))
+            cat = st.selectbox("Category", ["Food", "Shop", "Fish", "Travel", "Rent", "Others"], index=["Food", "Shop", "Fish", "Travel", "Rent", "Others"].index(v_cat))
+            ty = st.radio("Type", ["Debit", "Credit"], horizontal=True, index=0 if v_type == "Debit" else 1)
+
+            if st.form_submit_button("SAVE & NOTIFY"):
+                try:
+                    am = float(am_str.strip().replace(',', ''))
+                    if not st.session_state.entry_saved_flag:
+                        eng_it = translate_to_english_label(it, "Expense")
+                        eng_dt = format_english_datetime()
+                        target_url = get_active_web_app_url()
+                        payload = {
+                            "item": eng_it,
+                            "amount": am,
+                            "category": cat,
+                            "type": ty,
+                            "date": eng_dt
+                        }
+                        if target_url:
+                            requests.post(target_url, json=payload, timeout=10)
+                            refresh_user_sheet_cache()
+                        send_whatsapp_auto(f"✅ *Expense Entry*\n📝 {eng_it}\n💰 ₹{am}\n📅 {eng_dt}")
+
+                        st.session_state.entry_saved_flag = True
+                        st.success("Saved! ✅")
+                        time.sleep(1)
+                        st.session_state.entry_saved_flag = False
+                        st.rerun()
+                except Exception as e:
+                    st.error(f"Error! Valid amount required. {e}")
+
+    # --- CALENDAR ---
+    elif page == "📅 Calendar":
+        st.title("P&L Calendar View 📅")
+
+        st.markdown("""
+            <style>
+            .fc {
+                background-color: #ffffff !important;
+                color: #111111 !important;
+                padding: 12px;
+                border-radius: 14px;
+            }
+            .fc a, .fc-col-header-cell-cushion, .fc-daygrid-day-number {
+                color: #111111 !important;
+                text-decoration: none !important;
+                font-weight: 600 !important;
+            }
+            .fc-toolbar-title {
+                color: #111111 !important;
+                font-weight: 700 !important;
+            }
+            .fc-button-primary {
+                background-color: #e55353 !important;
+                border-color: #e55353 !important;
+                color: #ffffff !important;
+                font-weight: 700 !important;
+            }
+            .fc-event {
+                border: none !important;
+                border-radius: 3px !important;
+                font-size: 11px !important;
+                font-weight: 700 !important;
+                padding: 1px 3px !important;
+                margin-top: 2px !important;
+            }
+            </style>
+        """, unsafe_allow_html=True)
+
+        if df.empty:
+            st.info("No data available yet.")
+        else:
+            df_cal = df.dropna(subset=['Date']).copy()
+            df_cal['DayKey'] = df_cal['Date'].dt.strftime('%Y-%m-%d')
+
+            summary = (
+                df_cal.groupby('DayKey', as_index=False)
+                .agg({'Debit': 'sum', 'Credit': 'sum'})
+            )
+
+            events = []
+            for _, row in summary.iterrows():
+                if row['Debit'] > 0:
+                    events.append({
+                        "title": f"-₹{row['Debit']:,.0f}",
+                        "start": row['DayKey'],
+                        "backgroundColor": "#d9383a",
+                        "borderColor": "#d9383a",
+                        "textColor": "#ffffff"
+                    })
+                if row['Credit'] > 0:
+                    events.append({
+                        "title": f"+₹{row['Credit']:,.0f}",
+                        "start": row['DayKey'],
+                        "backgroundColor": "#2e8b57",
+                        "borderColor": "#2e8b57",
+                        "textColor": "#ffffff"
+                    })
+
+            calendar_options = {
+                "headerToolbar": {
+                    "left": "prev,next today",
+                    "center": "title",
+                    "right": "dayGridMonth"
+                },
+                "initialView": "dayGridMonth",
+                "height": "auto",
+                "dayMaxEvents": True
+            }
+
+            cal_data = calendar(
+                events=events,
+                options=calendar_options,
+                key="pnl_calendar_view"
+            )
+
+            selected_date = None
+            if cal_data:
+                if cal_data.get("callback") == "eventClick":
+                    ev = cal_data.get("eventClick", {}).get("event", {})
+                    selected_date = ev.get("start", "").split("T")[0]
+                elif cal_data.get("callback") == "dateClick":
+                    dt_obj = cal_data.get("dateClick", {}).get("date", "")
+                    selected_date = dt_obj.split("T")[0]
+
+            if selected_date:
+                st.markdown("---")
+                try:
+                    pretty_dt = pd.to_datetime(selected_date).strftime('%d %b %Y')
+                except Exception:
+                    pretty_dt = selected_date
+
+                st.subheader(f"📋 Details for {pretty_dt}")
+                day_df = df_cal[df_cal['DayKey'] == selected_date].copy()
+                if not day_df.empty:
+                    day_df['Date'] = day_df['Date'].dt.strftime('%d %b %Y')
+                    st.dataframe(day_df[['Date', 'Item', 'Debit', 'Credit']], use_container_width=True)
+                else:
+                    st.info("No entries found for this date.")
+
+    # --- REPORT & HISTORY ---
+    elif (page == "📊 Report" or page == "🔍 History"):
+        if df.empty:
+            st.info("No data available yet.")
+        else:
+            df_rep = df.dropna(subset=['Date']).copy()
+            df_rep['Month'] = df_rep['Date'].dt.strftime('%B %Y')
+            months = df_rep.dropna(subset=['Month']).sort_values(by='Date', ascending=False)['Month'].unique()
+
+            if len(months) == 0:
+                st.warning("No data found!")
+            else:
+                sel_m = st.selectbox("Select Month", months)
+                m_df = df_rep[df_rep['Month'] == sel_m].copy()
+                m_deb, m_crd = m_df['Debit'].sum(), m_df['Credit'].sum()
+
+                if page == "📊 Report":
+                    st.title("Monthly Expense Analysis")
+                    c1, c2, c3 = st.columns(3)
+                    c1.markdown(f'<div class="glass-card"><h3 style="color:#00FF00;">Credit</h3><h1 style="color:#00FF00;">₹{m_crd:,.2f}</h1></div>', unsafe_allow_html=True)
+                    c2.markdown(f'<div class="glass-card"><h3 style="color:#FF3131;">Expense</h3><h1 style="color:#FF3131;">₹{m_deb:,.2f}</h1></div>', unsafe_allow_html=True)
+                    c3.markdown(f'<div class="glass-card"><h3 style="color:#FFD700;">Savings</h3><h1 style="color:#FFD700;">₹{m_crd - m_deb:,.2f}</h1></div>', unsafe_allow_html=True)
+
+                    m_df['Cat'] = m_df['Item'].apply(lambda x: x.split(':')[0] if ':' in str(x) else 'Others')
+                    st.plotly_chart(px.pie(m_df[m_df['Debit'] > 0], values='Debit', names='Cat', hole=0.4), use_container_width=True)
+
+                clean_df = m_df.drop(columns=['Month'], errors='ignore')
+                clean_df['Date'] = clean_df['Date'].dt.strftime('%d %b %Y')
+                st.dataframe(clean_df.iloc[::-1], use_container_width=True)
+
+                if page == "📊 Report":
+                    pdf_bytes = create_pdf(clean_df)
+                    if pdf_bytes:
+                        st.download_button(
+                            label="📄 Download PDF Report",
+                            data=pdf_bytes,
+                            file_name=f"Expense_Report_{sel_m}.pdf",
+                            mime="application/pdf"
+                        )
+
+    # --- DEBT TRACKER ---
+    elif page == "🤝 Debt Tracker":
+        st.title("🤝 Debt Tracker")
+        df_debts = load_debts_data(active_csv)
+
+        tab1, tab2, tab3 = st.tabs(["📋 View All Debts", "➕ Add New Debt", "⚙️ Settlement History"])
+
+        with tab1:
+            st.subheader("Active Debts & Loans")
+            if not df_debts.empty:
+                pending_df = df_debts[df_debts['Status'] == "Pending"]
+                total_lent = pending_df[pending_df['Type'].str.contains("Lent", na=False)]['Amount'].sum()
+                total_borrowed = pending_df[pending_df['Type'].str.contains("Borrowed", na=False)]['Amount'].sum()
+            else:
+                total_lent, total_borrowed = 0.0, 0.0
+
+            col_a, col_b = st.columns(2)
+            col_a.markdown(f'<div class="glass-card"><h4 style="color:#00FF00;">Total Lent (Receivable)</h4><h2 style="color:#00FF00;">₹{total_lent:,.2f}</h2></div>', unsafe_allow_html=True)
+            col_b.markdown(f'<div class="glass-card"><h4 style="color:#FF3131;">Total Borrowed (Payable)</h4><h2 style="color:#FF3131;">₹{total_borrowed:,.2f}</h2></div>', unsafe_allow_html=True)
+
+            st.markdown("---")
+
+            if df_debts.empty or len(df_debts[df_debts['Status'] == "Pending"]) == 0:
+                st.info("No pending debts available.")
+            else:
+                pending_items = df_debts[df_debts['Status'] == "Pending"].to_dict('records')
+                for debt in pending_items:
+                    with st.container():
+                        c1, c2, c3, c4, c5 = st.columns([2, 2, 2, 2, 2])
+                        c1.write(f"**{debt['Name']}**")
+                        c2.write(f"{debt['Type']}")
+                        c3.write(f"**₹{debt['Amount']:,.2f}**")
+                        c4.write(f"{str(debt['Date']).split(' ')[0]}")
+
+                        if c5.button("✅ Settle", key=f"settle_cloud_{debt['ID']}"):
+                            try:
+                                target_url = get_active_web_app_url()
+                                payload = {"action": "settle_debt", "id": debt['ID']}
+                                if target_url:
+                                    requests.post(target_url, json=payload, timeout=10)
+                                    refresh_user_sheet_cache()
+                                st.success(f"Settled debt for {debt['Name']}.")
+                                time.sleep(1)
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Error: {e}")
+                        st.markdown("<hr style='margin: 5px 0; border-color: rgba(255,255,255,0.1);'>", unsafe_allow_html=True)
+
+        with tab2:
+            st.subheader("Add New Debt Entry")
+            with st.form("cloud_debt_form", clear_on_submit=True):
+                d_name = st.text_input("👤 Person Name")
+                d_type = st.selectbox("📌 Transaction Type", ["Lent", "Borrowed"])
+                d_amount = st.number_input("💰 Amount (₹)", min_value=1.0, step=10.0)
+                d_date = st.date_input("📅 Date", value=datetime.now(GST).date())
+
+                if st.form_submit_button("SAVE TO GOOGLE SHEET 💾"):
+                    if not d_name.strip():
+                        st.error("Please enter a person name.")
+                    else:
+                        try:
+                            eng_d_name = translate_to_english_label(d_name.strip(), "Person")
+                            eng_d_date = d_date.strftime("%d %b %Y")
+                            target_url = get_active_web_app_url()
+                            payload = {
+                                "action": "add_debt",
+                                "name": eng_d_name,
+                                "type": d_type,
+                                "amount": d_amount,
+                                "date": eng_d_date
+                            }
+                            if target_url:
+                                requests.post(target_url, json=payload, timeout=10)
+                                refresh_user_sheet_cache()
+                            send_whatsapp_auto(f"🤝 *New Debt Saved*\n👤 Person: {eng_d_name}\n📌 Type: {d_type}\n💰 Amt: ₹{d_amount}")
+
+                            st.success("Debt saved successfully! ✅")
+                            time.sleep(1)
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Failed to save: {e}")
+
+        with tab3:
+            st.subheader("Settled History")
+            if df_debts.empty or len(df_debts[df_debts['Status'] == "Settled"]) == 0:
+                st.info("No settled records available.")
+            else:
+                settled_df = df_debts[df_debts['Status'] == "Settled"]
+                for _, item in settled_df.iterrows():
+                    st.write(f"✔️ **{item['Name']}** - {item['Type']} - ₹{item['Amount']:,.2f} (Date: {str(item['Date']).split(' ')[0]})")
+
+    # --- MY AI BUDDY ---
+    elif page == "🧠 My AI Buddy":
+        st.title("🧠 Your Personal AI Buddy")
+        if "buddy_messages" not in st.session_state: st.session_state.buddy_messages = []
+        for msg in st.session_state.buddy_messages:
+            with st.chat_message(msg["role"]): st.markdown(msg["content"])
+        user_input = st.chat_input("Ask me anything in English, Malayalam, Arabic, or Hindi...", key="buddy_chat_box")
+        if user_input:
+            st.session_state.buddy_messages.append({"role": "user", "content": user_input})
+            with st.chat_message("user"): st.markdown(user_input)
+            with st.spinner("Thinking..."):
+                try:
+                    client = Groq(api_key=GROQ_API_KEY)
+                    system_prompt = (
+                        "You are a helpful personal AI assistant. Understand user messages in English, Malayalam, Arabic, or Hindi, "
+                        "but ALWAYS reply clearly and politely in English."
+                    )
+                    messages = [{"role": "system", "content": system_prompt}] + [{"role": m["role"], "content": m["content"]} for m in st.session_state.buddy_messages[-4:]]
+                    response = client.chat.completions.create(model="openai/gpt-oss-120b", messages=messages, max_tokens=1024)
+                    ai_reply = response.choices[0].message.content
+                    st.session_state.buddy_messages.append({"role": "assistant", "content": ai_reply})
+                    with st.chat_message("assistant"): st.markdown(ai_reply)
+                except Exception as e:
+                    st.error(f"Error: {e}")
+
+    # --- AI CHAT (Clear Malayalam/Multilingual Voice + Transcript + Context + Single Confirmation Box) ---
+    elif page == "🤖 AI Chat":
+        st.title("🤖 AI Agent & Assistant")
+
+        if st.session_state.ai_action_notice:
+            st.success(st.session_state.ai_action_notice)
+
+        if st.session_state.last_heard_text:
+            st.caption(f"🎙️ Heard: {st.session_state.last_heard_text}")
+
+        for h_msg in st.session_state.ai_chat_history[-6:]:
+            with st.chat_message(h_msg["role"]):
+                st.markdown(h_msg["content"])
+
+        if st.session_state.pending_entry:
+            p_item = st.session_state.pending_entry["item"]
+            p_amt = st.session_state.pending_entry["amount"]
+            p_date = st.session_state.pending_entry["date"]
+
+            st.info(f"**Confirm Entry:** {p_item} - ₹{p_amt} ({p_date}). Save this entry to sheet?")
+            col1, col2 = st.columns(2)
+
+            if col1.button("Yes", key="save_entry_btn"):
+                entry_data = st.session_state.pending_entry
+                st.session_state.pending_entry = None
+                st.session_state.last_processed_prompt = None
+                st.session_state.last_voice_text = ""
+                ok, status_msg = add_new_entry(
+                    item=entry_data['item'],
+                    amount=entry_data['amount'],
+                    category=entry_data['category'],
+                    type=entry_data['type'],
+                    entry_date=entry_data['date']
+                )
+                st.session_state.ai_action_notice = status_msg if ok else f"Not saved: {status_msg}"
+                st.session_state.ai_chat_history.append({"role": "assistant", "content": st.session_state.ai_action_notice})
+                st.rerun()
+
+            if col2.button("No", key="cancel_entry_btn"):
+                cancelled_item = st.session_state.pending_entry["item"]
+                cancelled_amt = st.session_state.pending_entry["amount"]
+                st.session_state.pending_entry = None
+                st.session_state.last_processed_prompt = None
+                st.session_state.last_voice_text = ""
+                st.session_state.ai_action_notice = f"Not saved to sheet: {cancelled_item} - ₹{cancelled_amt} (Cancelled)."
+                st.session_state.ai_chat_history.append({"role": "assistant", "content": st.session_state.ai_action_notice})
+                st.rerun()
+
+        v_col, _ = st.columns([1.4, 2.6])
+        with v_col:
+            v_raw = speech_to_text(
+                language='ml-IN',
+                start_prompt="🎙️ Speak (ML / EN)",
+                stop_prompt="⏹️ Stop",
+                just_once=True,
+                key=f'ai_voice_input_{st.session_state.ai_chat_key_id}'
+            )
+
+        prompt = st.chat_input("Type or speak in Malayalam, English, Arabic, or Hindi...", key="ai_chat_box")
+
+        final_prompt = None
+        if v_raw and v_raw.strip() and v_raw.strip() != st.session_state.last_voice_text:
+            st.session_state.last_voice_text = v_raw.strip()
+            st.session_state.last_heard_text = v_raw.strip()
+            st.session_state.ai_chat_key_id += 1
+            final_prompt = v_raw.strip()
+        elif prompt and prompt.strip():
+            st.session_state.last_heard_text = prompt.strip()
+            final_prompt = prompt.strip()
+
+        if final_prompt:
+            clean_cmd = final_prompt.lower().strip()
+
+            if clean_cmd in ["yes", "y", "yep", "ya", "ok", "okay", "അതെ", "ശരി", "نعم", "हां"] and st.session_state.pending_entry:
+                entry_data = st.session_state.pending_entry
+                st.session_state.pending_entry = None
+                st.session_state.last_processed_prompt = None
+                st.session_state.last_voice_text = ""
+                ok, status_msg = add_new_entry(
+                    item=entry_data['item'],
+                    amount=entry_data['amount'],
+                    category=entry_data['category'],
+                    type=entry_data['type'],
+                    entry_date=entry_data['date']
+                )
+                st.session_state.ai_action_notice = status_msg if ok else f"Not saved: {status_msg}"
+                st.session_state.ai_chat_history.append({"role": "user", "content": final_prompt})
+                st.session_state.ai_chat_history.append({"role": "assistant", "content": st.session_state.ai_action_notice})
+                st.rerun()
+
+            elif clean_cmd in ["no", "n", "nope", "cancel", "അല്ല", "വേണ്ട", "لا", "नहीं"] and st.session_state.pending_entry:
+                cancelled_item = st.session_state.pending_entry["item"]
+                cancelled_amt = st.session_state.pending_entry["amount"]
+                st.session_state.pending_entry = None
+                st.session_state.last_processed_prompt = None
+                st.session_state.last_voice_text = ""
+                st.session_state.ai_action_notice = f"Not saved to sheet: {cancelled_item} - ₹{cancelled_amt} (Cancelled)."
+                st.session_state.ai_chat_history.append({"role": "user", "content": final_prompt})
+                st.session_state.ai_chat_history.append({"role": "assistant", "content": st.session_state.ai_action_notice})
+                st.rerun()
+
+            else:
+                st.session_state.ai_action_notice = None
+                st.session_state.ai_chat_history.append({"role": "user", "content": final_prompt})
+                with st.spinner("Processing..."):
+                    try:
+                        today_str = datetime.now(GST).strftime('%Y-%m-%d')
+                        today_deb = 0.0
+                        today_crd = 0.0
+                        if not df.empty and 'Date' in df.columns:
+                            d_valid = df.dropna(subset=['Date'])
+                            t_rows = d_valid[d_valid['Date'].dt.strftime('%Y-%m-%d') == today_str]
+                            if not t_rows.empty:
+                                today_deb = float(t_rows['Debit'].sum())
+                                today_crd = float(t_rows['Credit'].sum())
+
+                        client = Groq(api_key=GROQ_API_KEY)
+                        eng_now = format_english_datetime()
+                        system_instruction = (
+                            f"You are a sharp, accurate English finance AI assistant. Current time (GST): {eng_now}. "
+                            f"Available balance: ₹{bal:,.2f}. Total Credit: ₹{t_in:,.2f}, Total Debit: ₹{t_out:,.2f}. "
+                            f"Today's Credit: ₹{today_crd:,.2f}, Today's Debit: ₹{today_deb:,.2f}. "
+                            f"Understand short or casual speech/text in Malayalam, English, Arabic, or Hindi, even if voice transcription has minor typos, "
+                            f"and ALWAYS respond clearly and concisely in English. "
+                            f"When the user asks for balance or today's balance, clearly state the Available Balance (₹{bal:,.2f}) and today's summary. "
+                            f"Accurately interpret Malayalam/Arabic/Hindi/English expense words and numbers (for example 'ചായ മൂന്ന്' -> item 'Tea', amount 3; "
+                            f"'ജയയ്ക്ക് 500 കൊടുത്തു' -> debt lent to 'Jaya', amount 500). "
+                            f"Do NOT invent weird names or ask unnecessary follow-up questions when an expense item and amount are clear. "
+                            f"When the user adds an expense or income, call 'add_new_entry' or 'add_multiple_entries'. "
+                            f"When money is lent or borrowed, call 'add_debt_entry'."
+                        )
+
+                        recent_ctx = [
+                            {"role": m["role"], "content": m["content"]}
+                            for m in st.session_state.ai_chat_history[-5:-1]
+                        ]
+                        messages_for_api = [
+                            {"role": "system", "content": system_instruction},
+                            *recent_ctx,
+  
