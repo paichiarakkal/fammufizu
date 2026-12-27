@@ -1,4 +1,5 @@
 import streamlit as st
+import google.generativeai as genai
 import pandas as pd
 import requests
 from datetime import datetime, timezone
@@ -8,78 +9,44 @@ from streamlit_mic_recorder import speech_to_text
 from streamlit_autorefresh import st_autorefresh
 from fpdf import FPDF
 import re
+import urllib.parse
+import threading
 import json
 from groq import Groq
 from streamlit_calendar import calendar
-from twilio.rest import Client
-
-# --- STREAMLIT UI SETUP ---
-st.set_page_config(page_title="PAICHI EXPENSES", layout="wide")
 
 # --- CONFIG & SETTINGS ---
-CSV_URL = st.secrets.get("GOOGLE_SHEET_CSV", "")
-WEB_APP_URL = st.secrets.get("APPS_SCRIPT_URL", "")
-WA_PHONE = "971551347989"
-
-USER_PINS = {
-    "faisal": st.secrets.get("PIN_FAISAL", ""),
-    "shabana": st.secrets.get("PIN_SHABANA", ""),
-    "admin": st.secrets.get("PIN_ADMIN", "")
-}
+CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vRccfZch3jSdHqrScpqsR_j3FSd70NbELC1j6_nPi-MQXdrhVr3BPcKoI1nub4mQql727pQRPWYk9C-/pub?gid=1583146028&single=true&output=csv"
+FORM_API = "https://docs.google.com/forms/d/e/1FAIpQLSfLySolQSiRXV0wELNPhUBlKJh77RnJKWc2-uqAM0TPNG3Q5A/formResponse"
+WA_PHONE, WA_API_KEY = "971551347989", "7463030"
+USER_PINS = {"faisal": "1470", "shabana": "1230", "admin": "7860"}
 BG_IMAGE_URL = "https://raw.githubusercontent.com/paichiarakkal/paichiarakkal/main/profile.jpg"
-GROQ_API_KEY = st.secrets.get("GROQ_API_KEY", "")
 
+# --- STREAMLIT UI SETUP ---
+st.set_page_config(page_title="PAICHI EXPENSES v4.0", layout="wide")
 st_autorefresh(interval=60000, key="auto_refresh")
 
-# ============================================
-# 🎨 3D GLASSMORPHISM CSS
-# ============================================
 st.markdown(f"""
     <style>
-    [data-testid="stAppViewContainer"] {{ 
-        background-image: linear-gradient(rgba(10, 10, 25, 0.85), rgba(10, 10, 25, 0.95)), url("{BG_IMAGE_URL}"); 
-        background-size: cover; background-attachment: fixed; background-position: center;
-    }}
-    [data-testid="stSidebar"] {{ 
-        background: rgba(20, 20, 35, 0.6) !important; backdrop-filter: blur(15px);
-        border-right: 1px solid rgba(255, 255, 255, 0.1); box-shadow: 5px 0 15px rgba(0,0,0,0.5);
-    }}
-    .stButton>button {{ 
-        background: linear-gradient(135deg, #FFD700, #FFA500); color: #000; border-radius: 12px; 
-        font-weight: bold; width: 100%; border: none; padding: 10px;
-        box-shadow: 0 4px 15px rgba(255, 215, 0, 0.4), inset 0 -3px 0 rgba(0,0,0,0.2);
-        transition: all 0.2s ease;
-    }}
-    .stButton>button:hover {{ transform: translateY(-2px); box-shadow: 0 6px 20px rgba(255, 215, 0, 0.6); }}
-    .glass-card {{ background: rgba(255, 255, 255, 0.05); backdrop-filter: blur(10px); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 20px; padding: 25px; box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.37); margin-bottom: 25px; text-align: center; }}
-    .balance-banner {{ background: linear-gradient(135deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.02)); backdrop-filter: blur(10px); padding: 30px; border-radius: 20px; border-left: 8px solid #FFD700; text-align: center; margin-bottom: 25px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }}
-    .category-box {{ background: rgba(0, 0, 0, 0.5); padding: 20px; border-radius: 15px; text-align: center; border-bottom: 4px solid #FFD700; margin-bottom: 15px; box-shadow: 0 4px 15px rgba(0,0,0,0.3); }}
-    .category-box:hover {{ transform: scale(1.03); }}
-    .alert-banner {{ background: linear-gradient(90deg, #ff4d4d, #cc0000); color: white; padding: 15px; border-radius: 10px; text-align: center; font-weight: bold; margin-bottom: 20px; box-shadow: 0 4px 15px rgba(255, 77, 77, 0.4); }}
-    .login-card {{ background: rgba(20, 20, 35, 0.8); backdrop-filter: blur(20px); padding: 40px; border-radius: 20px; max-width: 450px; margin: auto; margin-top: 80px; border: 1px solid rgba(255, 255, 255, 0.1); box-shadow: 0 15px 35px rgba(0,0,0,0.6); }}
-    h1, h2, h3, p, label {{ color: #FFFFFF !important; font-weight: bold !important; text-shadow: 0 2px 4px rgba(0,0,0,0.5); }}
-    [data-testid="stChatMessage"] {{ background: rgba(32, 44, 51, 0.9) !important; border-radius: 15px !important; padding: 15px !important; margin-bottom: 10px !important; border: 1px solid rgba(255,255,255,0.05) !important; box-shadow: 0 4px 10px rgba(0,0,0,0.3); }}
-    [data-testid="stChatInput"] {{ background-color: rgba(42, 57, 66, 0.8) !important; border-radius: 25px !important; border: 1px solid rgba(255,255,255,0.1) !important; padding: 5px !important; }}
-    [data-testid="stChatInput"] textarea {{ color: white !important; }}
-    input, textarea, select {{ color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important; background-color: rgba(0, 0, 0, 0.5) !important; border: 1px solid rgba(255, 255, 255, 0.2) !important; border-radius: 8px !important; }}
-    ::placeholder {{ color: #AAAAAA !important; }}
+    [data-testid="stAppViewContainer"] {{ background-image: linear-gradient(rgba(0, 0, 0, 0.75), rgba(0, 0, 0, 0.75)), url("{BG_IMAGE_URL}"); background-size: cover; background-attachment: fixed; }}
+    [data-testid="stSidebar"] {{ background: rgba(0, 0, 0, 0.85) !important; }}
+    .stButton>button {{ background-color: #FFD700; color: #000; border-radius: 10px; font-weight: bold; width: 100%; }}
+    .balance-banner {{ background: rgba(0, 0, 0, 0.7); backdrop-filter: blur(10px); padding: 25px; border-radius: 15px; border-left: 10px solid #FFD700; text-align: center; margin-bottom: 25px; }}
+    .purple-box {{ background: rgba(0, 0, 0, 0.7); padding: 20px; border-radius: 25px; border: 2px solid rgba(255, 215, 0, 0.3); text-align: center; margin-bottom: 20px; }}
+    .category-box {{ background: rgba(0, 0, 0, 0.7); padding: 15px; border-radius: 15px; text-align: center; border-bottom: 4px solid #FFD700; margin-bottom: 15px; }}
+    .alert-banner {{ background-color: #ff4d4d; color: white; padding: 10px; border-radius: 10px; text-align: center; font-weight: bold; margin-bottom: 20px; }}
+    .login-card {{ background: rgba(0, 0, 0, 0.8); padding: 25px; border-radius: 20px; max-width: 450px; margin: auto; margin-top: 50px; }}
+    h1, h2, h3, p, label {{ color: white !important; font-weight: bold !important; }}
     </style>
 """, unsafe_allow_html=True)
 
 if 'auth' not in st.session_state: st.session_state.auth, st.session_state.user = False, ""
 if 'custom_alert_text' not in st.session_state: st.session_state.custom_alert_text = "Shop kuri book"
 if 'low_limit' not in st.session_state: st.session_state.low_limit = 6000
-if "pending_entry" not in st.session_state: st.session_state.pending_entry = None
 
 # --- HELPER FUNCTIONS ---
 def send_whatsapp_auto(msg):
-    try:
-        account_sid = st.secrets.get("TWILIO_ACCOUNT_SID", "")
-        auth_token = st.secrets.get("TWILIO_AUTH_TOKEN", "")
-        if account_sid and auth_token:
-            client = Client(account_sid, auth_token)
-            client.messages.create(from_='whatsapp:+14155238886', body=msg, to=f'whatsapp:+{WA_PHONE}')
-    except: pass 
+    threading.Thread(target=lambda: requests.get(f"https://api.callmebot.com/whatsapp.php?phone={WA_PHONE}&text={urllib.parse.quote(msg)}&apikey={WA_API_KEY}", timeout=10)).start()
 
 def parse_mixed_dates(date_series):
     parsed = []
@@ -93,7 +60,6 @@ def parse_mixed_dates(date_series):
 @st.cache_data(ttl=10)
 def load_data():
     try:
-        if not CSV_URL: return pd.DataFrame()
         df = pd.read_csv(f"{CSV_URL}&r={random.randint(1,999)}")
         df.columns = df.columns.str.strip()
         df['Date'] = parse_mixed_dates(df['Date'])
@@ -130,57 +96,61 @@ def create_pdf(df):
         return bytes(pdf.output())
     except: return None
 
-def add_new_entry(item, amount, category="Others", type="Debit", entry_date=None):
+# --- GROQ AI AGENT SETUP ---
+GROQ_API_KEY = st.secrets.get("GROQ_API_KEY", "")
+if not GROQ_API_KEY: st.sidebar.error("Groq API Key ലഭ്യമല്ല!")
+
+def add_new_entry(item, amount, category="Others", type="Debit"):
     try:
-        if not entry_date: entry_date = datetime.now().strftime("%Y-%m-%d")
-        payload = {"item": item, "amount": amount, "category": category, "type": type, "date": entry_date, "sender": st.session_state.user.capitalize()}
-        requests.post(WEB_APP_URL, json=payload, timeout=10)
+        payload = {
+            "entry.1044099436": datetime.now().strftime("%Y-%m-%d"), 
+            "entry.2013476337": f"[{st.session_state.user.capitalize()}] {category}: {item}", 
+            "entry.1460982454": amount if type.lower() == "debit" else 0, 
+            "entry.1221658767": 0 if type.lower() == "debit" else amount
+        }
+        requests.post(FORM_API, data=payload, timeout=10)
         send_whatsapp_auto(f"✅ *AI Entry Added*\n📝 Item: {item}\n💰 Amt: ₹{amount}")
-        return f"Success: {item} - ₹{amount} ({type}) on {entry_date}"
-    except Exception as e: return f"Error: {str(e)}"
+        return f"Success: {item} - ₹{amount} ({type})"
+    except Exception as e:
+        return f"Error: {str(e)}"
 
-def add_multiple_entries(entries_list):
-    results = []
-    try:
-        for entry in entries_list:
-            item = entry.get('item', 'Unknown')
-            amount = entry.get('amount', 0)
-            category = entry.get('category', 'Others')
-            entry_type = entry.get('type', 'Debit')
-            entry_date = entry.get('date', datetime.now().strftime('%Y-%m-%d'))
-            payload = {"item": item, "amount": amount, "category": category, "type": entry_type, "date": entry_date, "sender": st.session_state.user.capitalize()}
-            requests.post(WEB_APP_URL, json=payload, timeout=10)
-            results.append(f'{item} - ₹{amount}')
-        summary_text = '\n'.join([f'• {r}' for r in results])
-        send_whatsapp_auto(f'✅ *AI Multi-Entries Added*\n{summary_text}')
-        return f'Success: Added {len(results)} items.'
-    except Exception as e: return f'Error: {str(e)}'
-
-tools = [
-    {"type": "function", "function": {"name": "add_new_entry", "description": "Add a single expense or income", "parameters": {"type": "object", "properties": {"item": {"type": "string"}, "amount": {"type": "number"}, "category": {"type": "string", "description": "Food, Shop, Fish, Travel, Rent, Others"}, "type": {"type": "string", "enum": ["Debit", "Credit"]}, "date": {"type": "string", "description": "YYYY-MM-DD"}}, "required": ["item", "amount"]}}},
-    {"type": "function", "function": {"name": "add_multiple_entries", "description": "Add multiple expenses", "parameters": {"type": "object", "properties": {"entries_list": {"type": "array", "items": {"type": "object", "properties": {"item": {"type": "string"}, "amount": {"type": "number"}, "category": {"type": "string"}, "type": {"type": "string", "enum": ["Debit", "Credit"]}, "date": {"type": "string"}}, "required": ["item", "amount"]}}}, "required": ["entries_list"]}}}
-]
+tools = [{
+    "type": "function",
+    "function": {
+        "name": "add_new_entry",
+        "description": "Add a new expense or income to Google Sheet.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "item": {"type": "string", "description": "Item name (e.g., Tea, Petrol)"},
+                "amount": {"type": "number", "description": "Amount (e.g., 50, 500)"},
+                "category": {"type": "string", "description": "Food, Shop, Fish, Travel, Rent, Others"},
+                "type": {"type": "string", "enum": ["Debit", "Credit"], "description": "Debit for expense, Credit for income"}
+            },
+            "required": ["item", "amount"]
+        }
+    }
+}]
 
 # --- 🔒 LOGIN SCREEN ---
 if not st.session_state.auth:
-    _, mid, _ = st.columns([1, 2, 1])
-    with mid:
-        st.markdown('<div class="login-card">', unsafe_allow_html=True)
-        st.subheader("🔐 PAICHI EXPENSES LOGIN")
-        u = st.selectbox("👤 Select User", ["faisal", "shabana", "admin"]).lower()
-        pin = st.text_input("🔑 Enter 4-Digit PIN", type="password", max_chars=4)
-        if st.button("UNLOCK APP 🔓"):
-            if USER_PINS.get(u) == pin:
-                st.session_state.auth, st.session_state.user = True, u
-                st.rerun()
-            else: st.error("❌ Incorrect PIN!")
-        st.markdown('</div>', unsafe_allow_html=True)
+    st.markdown('<div class="login-card">', unsafe_allow_html=True)
+    st.subheader("🔐 PAICHI EXPENSES LOGIN")
+    u = st.selectbox("👤 Select User", ["faisal", "shabana", "admin"]).lower()
+    pin = st.text_input("🔑 Enter 4-Digit PIN", type="password", max_chars=4)
+    if st.button("UNLOCK APP 🔓"):
+        if USER_PINS.get(u) == pin:
+            st.session_state.auth, st.session_state.user = True, u
+            st.rerun()
+        else: st.error("❌ Incorrect PIN!")
+    st.markdown('</div>', unsafe_allow_html=True)
 
 else:
     df = load_data()
     t_in, t_out = (df['Credit'].sum(), df['Debit'].sum()) if not df.empty else (0.0, 0.0)
     bal = t_in - t_out
     
+    # SIDEBAR SETTINGS
     if st.session_state.user != "shabana":
         with st.sidebar.expander("⚙️ Settings"):
             st.session_state.custom_alert_text = st.text_area("Alert Message", value=st.session_state.custom_alert_text)
@@ -189,8 +159,9 @@ else:
     if bal < st.session_state.low_limit:
         st.markdown(f'<div class="alert-banner">⚠️ ബാലൻസ് കുറവാണ്: {st.session_state.custom_alert_text} (₹{bal:,.2f})!</div>', unsafe_allow_html=True)
 
-    st.markdown(f'<div class="balance-banner"><span style="font-size:22px; color:#E0B0FF; letter-spacing: 2px;">AVAILABLE BALANCE</span><br><span style="font-size:50px; color:#FFD700; font-family: monospace;">₹{bal:,.2f}</span></div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="balance-banner"><span style="font-size:20px; color:#E0B0FF;">Available Balance</span><br><span style="font-size:40px; color:#FFD700;">₹{bal:,.2f}</span></div>', unsafe_allow_html=True)
     
+    # 🔥 MENU-വിൽ "My AI Buddy" ചേർത്തു
     menu = ["💰 Add Entry", "📅 Calendar", "📊 Report", "🔍 History", "🤝 Debt Tracker", "🤖 AI Chat", "🧠 My AI Buddy"]
     if st.session_state.user != "shabana": menu.insert(0, "🏠 Dashboard")
     page = st.sidebar.radio("Menu", menu)
@@ -199,8 +170,7 @@ else:
     # --- DASHBOARD ---
     if page == "🏠 Dashboard" and not df.empty:
         st.title("Financial Overview")
-        st.markdown(f'<div class="glass-card"><h2 style="color:#00FF00;">Credit: ₹{t_in:,.2f}</h2><h2 style="color:#FF3131;">Debit: ₹{t_out:,.2f}</h2></div>', unsafe_allow_html=True)
-        
+        st.markdown(f'<div class="purple-box"><h2 style="color:#00FF00;">Credit: ₹{t_in:,.2f}</h2><h2 style="color:#FF3131;">Debit: ₹{t_out:,.2f}</h2></div>', unsafe_allow_html=True)
         def extract_cat(x):
             item_text = str(x).lower()
             if any(w in item_text for w in ["food", "ഭക്ഷണം", "ചായ", "ഹോട്ടൽ", "ബിരിയാണി"]): return "Food"
@@ -214,8 +184,7 @@ else:
         cols = st.columns(3)
         for idx, (c_name, c_amt) in enumerate(cats.items()):
             if c_amt > 0:
-                with cols[idx % 3]: 
-                    st.markdown(f'<div class="category-box"><span style="color:#aaa;">Total {c_name}</span><br><span style="font-size:24px; color:#FFF;">₹{c_amt:,.2f}</span></div>', unsafe_allow_html=True)
+                with cols[idx % 3]: st.markdown(f'<div class="category-box"><span style="color:#aaa;">Total {c_name}</span><br><span style="font-size:24px; color:#FFF;">₹{c_amt:,.2f}</span></div>', unsafe_allow_html=True)
 
     # --- ADD ENTRY ---
     elif page == "💰 Add Entry":
@@ -239,16 +208,14 @@ else:
             am_str = st.text_input("Amount", value=str(v_amt))
             cat = st.selectbox("Category", ["Food", "Shop", "Fish", "Travel", "Rent", "Others"], index=["Food", "Shop", "Fish", "Travel", "Rent", "Others"].index(v_cat))
             ty = st.radio("Type", ["Debit", "Credit"], horizontal=True, index=0 if v_type == "Debit" else 1)
-            
             if st.form_submit_button("SAVE & NOTIFY"):
                 try:
                     am = float(am_str.strip().replace(',', ''))
-                    payload = {"item": it, "amount": am, "category": cat, "type": ty, "date": datetime.now().strftime("%Y-%m-%d"), "sender": st.session_state.user.capitalize()}
-                    requests.post(WEB_APP_URL, json=payload, timeout=10)
+                    payload = {"entry.1044099436": datetime.now().strftime("%Y-%m-%d"), "entry.2013476337": f"[{st.session_state.user.capitalize()}] {cat}: {it}", "entry.1460982454": am if ty=="Debit" else 0, "entry.1221658767": 0 if ty=="Debit" else am}
+                    requests.post(FORM_API, data=payload, timeout=10)
                     send_whatsapp_auto(f"✅ *Paichi Entry*\n📝 {it}\n💰 ₹{am}")
                     st.success("Saved! ✅"); st.rerun()
-                except Exception as e: 
-                    st.error(f"Error! Valid amount required. {e}")
+                except: st.error("Error! Valid amount required.")
 
     # --- CALENDAR ---
     elif page == "📅 Calendar" and not df.empty:
@@ -262,6 +229,7 @@ else:
         
         cal_data = calendar(events=events, options={"headerToolbar": {"left": "prev,next today", "center": "title", "right": "dayGridMonth"}, "initialView": "dayGridMonth"}, key="pnl_calendar")
         
+        # സുരക്ഷിതമായി event ഡാറ്റ എടുക്കുന്നു
         if cal_data and cal_data.get("callback") == "eventClick":
             event_data = cal_data.get("eventClick", {}).get("event", {})
             dt_click = event_data.get("start", "").split("T")[0]
@@ -287,9 +255,9 @@ else:
             if page == "📊 Report":
                 st.title("Monthly Expense Analysis")
                 c1, c2, c3 = st.columns(3)
-                c1.markdown(f'<div class="glass-card"><h3 style="color:#00FF00;">Credit</h3><h1 style="color:#00FF00;">₹{m_crd:,.2f}</h1></div>', unsafe_allow_html=True)
-                c2.markdown(f'<div class="glass-card"><h3 style="color:#FF3131;">Expense</h3><h1 style="color:#FF3131;">₹{m_deb:,.2f}</h1></div>', unsafe_allow_html=True)
-                c3.markdown(f'<div class="glass-card"><h3 style="color:#FFD700;">Savings</h3><h1 style="color:#FFD700;">₹{m_crd - m_deb:,.2f}</h1></div>', unsafe_allow_html=True)
+                c1.markdown(f'<div class="purple-box"><h3 style="color:#00FF00;">Credit</h3><h1 style="color:#00FF00;">₹{m_crd:,.2f}</h1></div>', unsafe_allow_html=True)
+                c2.markdown(f'<div class="purple-box"><h3 style="color:#FF3131;">Expense</h3><h1 style="color:#FF3131;">₹{m_deb:,.2f}</h1></div>', unsafe_allow_html=True)
+                c3.markdown(f'<div class="purple-box"><h3 style="color:#FFD700;">Savings</h3><h1 style="color:#FFD700;">₹{m_crd - m_deb:,.2f}</h1></div>', unsafe_allow_html=True)
                 
                 m_df['Cat'] = m_df['Item'].apply(lambda x: x.split(':')[0] if ':' in str(x) else 'Others')
                 st.plotly_chart(px.pie(m_df[m_df['Debit'] > 0], values='Debit', names='Cat', hole=0.4), use_container_width=True)
@@ -303,128 +271,37 @@ else:
         st.title("🤝 Debt Tracker")
         st.info("വരും ദിവസങ്ങളിൽ ഇതിലേക്ക് കൂടുതൽ ഫീച്ചറുകൾ വരും!")
 
-    # --- MY AI BUDDY ---
+    # --- MY AI BUDDY (പുതിയ പേജ്) ---
     elif page == "🧠 My AI Buddy":
         st.title("🧠 Your Personal AI Buddy")
+        st.write("എന്നോട് എന്തും ചോദിക്കാം. (ഉദാ: 'ഒരു കവിത എഴുതൂ', 'ഇന്ന് എന്ത് പാചകം ചെയ്യണം?')")
+        
         if "buddy_messages" not in st.session_state: st.session_state.buddy_messages = []
+        
         for msg in st.session_state.buddy_messages:
             with st.chat_message(msg["role"]): st.markdown(msg["content"])
-        user_input = st.chat_input("Ask me anything...", key="buddy_chat_box")
+            
+        user_input = st.chat_input("Ask me anything...")
+        
         if user_input:
             st.session_state.buddy_messages.append({"role": "user", "content": user_input})
             with st.chat_message("user"): st.markdown(user_input)
+            
             with st.spinner("ആലോചിക്കുന്നു..."):
                 try:
                     client = Groq(api_key=GROQ_API_KEY)
-                    system_prompt = "You are a helpful personal AI assistant for a 51-year-old Malayali. Answer their questions in Malayalam in a friendly way."
+                    system_prompt = "You are a helpful personal AI assistant for a 51-year-old Malayali. Answer their questions in Malayalam in a friendly way. You can help with daily life, cooking, general knowledge, and motivation."
+                    
                     messages = [{"role": "system", "content": system_prompt}] + [{"role": m["role"], "content": m["content"]} for m in st.session_state.buddy_messages[-4:]]
-                    response = client.chat.completions.create(model="openai/gpt-oss-120b", messages=messages, max_tokens=1024)
+                    
+                    response = client.chat.completions.create(
+                        model="llama-3.3-70b-versatile",
+                        messages=messages,
+                        max_tokens=500
+                    )
+                    
                     ai_reply = response.choices[0].message.content
                     st.session_state.buddy_messages.append({"role": "assistant", "content": ai_reply})
                     with st.chat_message("assistant"): st.markdown(ai_reply)
-                except Exception as e: st.error(f"Error: {e}")
-
-    # --- AI CHAT (AI Agent with Confirmation) ---
-    elif page == "🤖 AI Chat":
-        st.title("🤖 AI Agent & Assistant")
-        
-        if "messages" not in st.session_state: st.session_state.messages = []
-
-        # കൺഫേം ചെയ്യാനുള്ള UI
-        if st.session_state.pending_entry:
-            st.warning(f"⏳ നിങ്ങൾ പറഞ്ഞത്: **{st.session_state.pending_entry['item']} - ₹{st.session_state.pending_entry['amount']}**. ഇത് എൻട്രി ചെയ്യണോ?")
-            col1, col2 = st.columns(2)
-            
-            if col1.button("✅ Yes, Save it"):
-                result = add_new_entry(
-                    item=st.session_state.pending_entry['item'], 
-                    amount=st.session_state.pending_entry['amount'], 
-                    category=st.session_state.pending_entry['category'], 
-                    type=st.session_state.pending_entry['type'],
-                    entry_date=st.session_state.pending_entry['date']
-                )
-                if "Success" in result:
-                    ai_msg = f"✅ ചേട്ടാ, {st.session_state.pending_entry['item']}-ന് ₹{st.session_state.pending_entry['amount']} എൻട്രി ഇട്ടിട്ടുണ്ട്!"
-                else:
-                    ai_msg = f"❌ എൻട്രി ഇടാൻ പറ്റിയില്ല: {result}"
-                
-                st.session_state.messages.append({"role": "assistant", "content": ai_msg})
-                st.session_state.pending_entry = None
-                st.rerun()
-                
-            if col2.button("❌ No, Cancel"):
-                ai_msg = "ശരി ചേട്ടാ, ഞാൻ എൻട്രി ഇട്ടിട്ടില്ല. വേറെ എന്തെങ്കിലും വേണോ?"
-                st.session_state.messages.append({"role": "assistant", "content": ai_msg})
-                st.session_state.pending_entry = None
-                st.rerun()
-
-        # ചാറ്റ് ഹിസ്റ്ററി കാണിക്കുക
-        for message in st.session_state.messages:
-            with st.chat_message(message["role"]): st.markdown(message["content"])
-
-        # യൂസർ ഇൻപുട്ട് എടുക്കുക
-        v_raw = speech_to_text(language='ml', key='ai_voice_input')
-        prompt = st.chat_input("Ask anything or add expense...", key="ai_chat_box")
-        
-        final_prompt = v_raw if v_raw else prompt
-
-        if final_prompt:
-            st.session_state.messages.append({"role": "user", "content": final_prompt})
-            with st.chat_message("user"): st.markdown(final_prompt)
-
-            with st.spinner("AI ആലോചിക്കുന്നു..."):
-                try:
-                    client = Groq(api_key=GROQ_API_KEY)
-                    today_date = datetime.now().strftime("%Y-%m-%d")
-                    
-                    system_instruction = f"""
-                    നീ ഒരു ഫിനാൻസ് AI അസിസ്റ്റന്റാണ്. 
-                    ഇന്നത്തെ തീയതി: {today_date}.
-                    ബാലൻസ്: {bal} Rs. 
-                    'Item Amount' എന്ന രീതിയിൽ എഴുതിയാൽ ഉടൻ 'add_new_entry' എന്ന ടൂൾ ഉപയോഗിക്കുക.
-                    തീയതി പ്രത്യേകം പറഞ്ഞിട്ടില്ലെങ്കിൽ, ഇന്നത്തെ തീയതി തന്നെ നൽകുക. ഒരിക്കലും null കൊടുക്കരുത്.
-                    """
-                    
-                    messages_for_api = [{"role": "system", "content": system_instruction}] + [{"role": m["role"], "content": m["content"]} for m in st.session_state.messages[-3:]]
-
-                    response = client.chat.completions.create(
-                        model="openai/gpt-oss-120b", 
-                        messages=messages_for_api,
-                        tools=tools,
-                        tool_choice="auto",
-                        max_tokens=1024
-                    )
-
-                    response_message = response.choices[0].message
-                    
-                    if response_message.tool_calls:
-                        for tool_call in response_message.tool_calls:
-                            if tool_call.function.name == 'add_new_entry':
-                                args = json.loads(tool_call.function.arguments)
-                                
-                                entry_date = args.get("date")
-                                if not entry_date or entry_date == "null":
-                                    entry_date = datetime.now().strftime("%Y-%m-%d")
-
-                                st.session_state.pending_entry = {
-                                    "item": args.get("item"),
-                                    "amount": args.get("amount"),
-                                    "category": args.get("category", "Others"),
-                                    "type": args.get("type", "Debit"),
-                                    "date": entry_date
-                                }
-                                ai_reply = f"ഞാൻ ഇത് എൻട്രി ചെയ്യാൻ പോകുന്നു: {st.session_state.pending_entry['item']} - ₹{st.session_state.pending_entry['amount']}. ശരിയാണോ?"
-                                
-                                if not st.session_state.messages or st.session_state.messages[-1]["content"] != ai_reply:
-                                    st.session_state.messages.append({"role": "assistant", "content": ai_reply})
-                                
-                                st.rerun()
-                                
-                    elif response_message.content:
-                        ai_reply = response_message.content
-                        if not st.session_state.messages or st.session_state.messages[-1]["content"] != ai_reply:
-                            st.session_state.messages.append({"role": "assistant", "content": ai_reply})
-                        with st.chat_message("assistant"): st.markdown(ai_reply)
-
                 except Exception as e:
-                    st.error(f"AI Error: {str(e)}")
+                    st.error(f"Error: {e}")
