@@ -3,9 +3,6 @@ import pandas as pd
 import requests
 from datetime import datetime, timezone
 import random
-from streamlit_mic_recorder import speech_to_text
-from streamlit_autorefresh import st_autorefresh
-from fpdf import FPDF
 import re
 import urllib.parse
 import threading
