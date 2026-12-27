@@ -3,7 +3,6 @@ import pandas as pd
 import requests
 from datetime import datetime, timezone
 import random
-import plotly.express as px
 from streamlit_mic_recorder import speech_to_text
 from streamlit_autorefresh import st_autorefresh
 from fpdf import FPDF
